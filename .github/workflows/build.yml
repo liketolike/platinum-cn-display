@@ -1,0 +1,102 @@
+name: Build Platinum name-display patch
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Xzonn/PokemonChineseTranslationRevise pinned commit (2026-12-31).
+  XZONN_COMMIT: 54a3ab66bd9cf328b873e0d4b73a0739bc7ab64f
+
+jobs:
+  build-font:
+    # Same approach as Xzonn's own CI: fonts are rendered on Windows
+    # with SimSun + MS Gothic, then the Linux build uses them prebuilt.
+    runs-on: windows-latest
+    steps:
+      - name: Clone Xzonn translation (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: Xzonn/PokemonChineseTranslationRevise
+          ref: ${{ env.XZONN_COMMIT }}
+          path: xzonn
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        working-directory: xzonn
+        run: python -m pip install -r requirements.txt
+      - name: Build Platinum font
+        working-directory: xzonn
+        run: |
+          python scripts/gen4_build.py archive Pt graphic/pl_font.narc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: font-pt
+          path: xzonn/out/Pt/data/graphic/pl_font.narc
+          if-no-files-found: error
+          retention-days: 1
+
+  build-patch:
+    needs: build-font
+    runs-on: ubuntu-latest
+    container:
+      image: xzonn/devkitarm:20250824
+    env:
+      XZ_PATCH_VERSION: "${{ github.sha }}"
+      GEN4_PREBUILT_FONTS: '1'
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Clone Xzonn translation (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: Xzonn/PokemonChineseTranslationRevise
+          ref: ${{ env.XZONN_COMMIT }}
+          path: xzonn
+      - name: Download prebuilt font
+        uses: actions/download-artifact@v4
+        with:
+          name: font-pt
+          path: xzonn/out/Pt/data/graphic
+      - uses: astral-sh/setup-uv@v7
+      - name: Install Python dependencies
+        working-directory: xzonn
+        run: |
+          uv venv --python 3.12
+          uv pip install -r requirements.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Integrate name-display module
+        run: |
+          python3 repo/tools/integrate.py --xzonn xzonn --repo repo
+      - name: Build pinyin overlay with module (for stub addresses)
+        working-directory: xzonn
+        run: make --no-print-directory -C asm/pinyin_keyboard/overlay GAME=Pt
+      - name: Generate stub addresses from overlay ELF
+        run: |
+          python3 repo/tools/gen_stub_addrs.py \
+            --overlay-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_0000.elf \
+            --out xzonn/asm/pinyin_keyboard/overlay_ldr/src/nd_addrs.h
+      - name: Build Platinum patch
+        working-directory: xzonn
+        run: make Pt
+      - name: Verify patch (static checks)
+        run: |
+          python3 repo/tools/verify_patch.py \
+            --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn
+          ls -l xzonn/out/Patch-Pt.xzp
+          sha256sum xzonn/out/Patch-Pt.xzp
+      - name: Upload patch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Patch-Pt-name-display
+          path: xzonn/out/Patch-Pt.xzp
+          if-no-files-found: error
