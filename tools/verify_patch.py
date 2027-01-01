@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify a built Patch-Pt.xzp: contents, hashes, arm9 trampoline /
 call-site bytes, overlay magic, and that text bank 369 stayed
-Japanese while 408 is Chinese. Prints PASS/FAIL per check and exits
+Japanese while 408/421 are Chinese. Prints PASS/FAIL per check and exits
 nonzero on any failure. Static checks only - not a substitute for
 melonDS testing (see TESTING.md)."""
 import argparse
@@ -62,6 +62,14 @@ def main() -> None:
         b = at(addr, 8)
         check(f"main trampoline {label}", b[:4] == bytes.fromhex("004b1847"),
               b.hex())
+    for addr, label in ((0x02027420, "rival getter"),
+                        (0x0202742C, "rival setter"),
+                        (0x02025A94, "player setter"),
+                        (0x0200B3D4, "player dialogue")):
+        b = at(addr, 8)
+        target = struct.unpack_from("<I", b, 4)[0]
+        check(f"trainer-name trampoline {label}", b[:4] == bytes.fromhex("004b1847"),
+              f"{b.hex()} -> {target:#010x}")
     for addr in (0x0202DD9C, 0x0202BCC4, 0x0202BD94):
         b = at(addr, 12)
         check(f"record trampoline {addr:#010x}",
@@ -97,6 +105,8 @@ def main() -> None:
               built.files[369] == original.files[369])
         check("text 408 is Chinese (differs from original)",
               built.files[408] != original.files[408])
+        check("text 421 preset names stay Chinese (differs from original)",
+              built.files[421] != original.files[421])
     except Exception as exc:  # noqa: BLE001 - report, do not hide
         check("text bank check ran", False, repr(exc))
 

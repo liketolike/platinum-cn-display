@@ -37,6 +37,7 @@ PhotoPokemon_SetDataFromMon_Orig = 0x020294DC|1;
 FieldSystem_SaveTVSegment = 0x0206C638|1;
 TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8|1;
 JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4|1;
+SetStringTemplateArg = 0x0200B384|1;
 """
 
 # Code appended to scripts/gen4_binaries.py. Writes the arm9-side
@@ -88,6 +89,29 @@ def install_name_display(group, game, main, table):
       raise ValueError(f"unexpected entry bytes at {addr:#010x}: {bytes(arm9[offset:offset + 8]).hex()}")
     write(offset, struct.pack("<HHI", 0x4B00, 0x4718, loader_symbols[stub] | 1),
           f"main trampoline -> {stub}")
+
+  # Rival-name getter: 8-byte trampoline to the loading stub
+  # (selector 2), like the main hooks. Original entry bytes verified.
+  offset = 0x02027420 - ARM9_BASE
+  if bytes(arm9[offset:offset + 8]) != bytes.fromhex("014940187047c046"):
+    raise ValueError(f"unexpected rival getter entry bytes: {bytes(arm9[offset:offset + 8]).hex()}")
+  write(offset, struct.pack("<HHI", 0x4B00, 0x4718,
+                            loader_symbols["NameDisplay_StubRivalName"] | 1),
+        "rival getter trampoline -> NameDisplay_StubRivalName")
+
+  # Trainer-name direct trampolines (8 bytes, r3 clobbered; none of
+  # these functions takes an argument in r3): name setters and the
+  # player-name dialogue template. Entry bytes verified first.
+  for addr, wrapper, expect in (
+    (0x0202742C, "NameDisplay_SetRivalName", "021c081c0249034b"),
+    (0x02025A94, "NameDisplay_SetPlayerNameFromString", "024b021c081c111c"),
+    (0x0200B3D4, "NameDisplay_SetPlayerNameTemplate", "38b5051c101c0c1c"),
+  ):
+    offset = addr - ARM9_BASE
+    if bytes(arm9[offset:offset + 8]) != bytes.fromhex(expect):
+      raise ValueError(f"unexpected entry bytes at {addr:#010x}: {bytes(arm9[offset:offset + 8]).hex()}")
+    write(offset, struct.pack("<HHI", 0x4B00, 0x4718, symbols[wrapper] | 1),
+          f"trainer-name trampoline -> {wrapper}")
 
   # Record entry trampolines: 12 bytes, push {r3,lr} preserves the
   # live r3 argument; prologue in the overlay pops and branches.
@@ -196,7 +220,8 @@ def main() -> None:
     loader_src = xzonn / "asm/pinyin_keyboard/overlay_ldr/src"
 
     # 1. Copy module sources into the pinyin overlay / loader.
-    for name in ("name_display.c", "record_hooks.c", "hooks.S", "jp_species_names.h"):
+    for name in ("name_display.c", "record_hooks.c", "trainer_name.c",
+                 "hooks.S", "jp_species_names.h", "preset_names.h"):
         print(f"[integrate] copy src/{name} -> overlay/src/")
         if not dry:
             shutil.copyfile(repo / "src" / name, overlay_src / name)
@@ -211,7 +236,7 @@ def main() -> None:
         "ASM_SRCS:= $(PINYIN_SOURCE_DIR)/embedded_resources.S $(PINYIN_SOURCE_DIR)/misc.S\n",
         "ASM_SRCS:= $(PINYIN_SOURCE_DIR)/embedded_resources.S $(PINYIN_SOURCE_DIR)/misc.S\n"
         "ifeq ($(GAME),Pt)\n"
-        "C_SRCS  += src/name_display.c src/record_hooks.c\n"
+        "C_SRCS  += src/name_display.c src/record_hooks.c src/trainer_name.c\n"
         "ASM_SRCS+= src/hooks.S src/replay_gen.S\n"
         "endif\n",
         dry)
