@@ -50,3 +50,17 @@ arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
 
 - Actions 构建全流程、loader+stub 实际大小、静态校验输出。
 - 全部游戏内行为,见 TESTING.md。
+
+## 2027-01-02 主角/劲敌预设名增量审计
+
+- arm9 字节改动新增 4 处 8 字节跳板:劲敌 getter 0x02027420
+  (经 stub 选择子 2)、劲敌 setter 0x0202742C、主角 setter
+  0x02025A94、主角对话 0x0200B3D4(后三处直跳 overlay),
+  integrate 全部校验原入口字节,verify 全部检查跳板形态。
+- stub 152→164 字节(选择子表分发+劲敌回退重实现,魔数只比
+  顶字节);loader+stub 构建断言 ≤0x12C 不变。
+- 文本:421 保持中文(verify 新增断言),369/408 策略不变。
+- 存档格式、物种数据、加密校验未动;setter 非预设名行为与
+  原函数一致;TrainerInfo_Name 读取入口未钩,无中文名入库路径。
+- 新增文件:src/trainer_name.c、src/preset_names.h(48 对,
+  生成表)、tools/gen_preset_names.py。

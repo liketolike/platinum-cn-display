@@ -179,3 +179,36 @@ r3 被跳板占用:两函数均不以 r3 传参且使用前先赋值,安全
 src/hooks.S 均通过,产出目标文件(.text 0x518、.rodata
 0x1740、.bss 8 字节)。仅为语法/目标文件级验证:未链接、
 未与 Xzonn 构建集成、未在 melonDS 运行。
+
+## 主角/劲敌预设名(2027-01-02 新增,静态复核,未实机)
+
+用户确认主角/劲敌均为游戏预设名,要求显示中文、存档保持日文,
+不取中文名、不用拼音输入法。以下地址在本机用 ndspy 解压 Xzonn
+克隆 `original_files/Pt/Pt/arm9.bin`(基址 0x02000000)+ capstone
+Thumb 反汇编 + 全 arm9 BL 调用图扫描复核:
+
+| 函数 | 日版地址 | 入口字节(前 8) | 证据 |
+|---|---|---|---|
+| MiscSaveBlock_RivalName | 0x02027420 | 014940187047c046 | `ldr r1,[pc,#4]; adds r0,r0,r1; bx lr; nop`,字面量 0x724;arm9 内 BL 调用点仅 2 处:0x0200B404(StringTemplate_SetRivalName 内)与 0x02078A66(劲敌战 Trainer_Encounter) |
+| MiscSaveBlock_SetRivalName | 0x0202742C | 021c081c0249034b | `adds r2,r0; adds r0,r1; ldr r1,[pc,#8](=0x724); ldr r3,[pc,#12](=String_ToChars 0x020239E5); adds r1,r2,r1; movs r2,#8; bx r3`;arm9 内无 BL 调用者(开局 overlay 调用) |
+| TrainerInfo_SetNameFromString | 0x02025A94 | 024b021c081c111c | `ldr r3,[pc,#8](=String_ToChars); adds r2,r0; adds r0,r1; adds r1,r2; movs r2,#8; bx r3`;arm9 内无 BL 调用者 |
+| TrainerInfo_Name | 0x02025AA4 | 7047... | `bx lr`(名字是 TrainerInfo 首字段);不钩,见 DESIGN |
+| StringTemplate_SetPlayerName | 0x0200B3D4 | 38b5051c101c0c1c | `push {r3,r4,r5,lr}; adds r5,r0; adds r0,r2; adds r4,r1; bl TrainerInfo_Name; adds r1,r0; ldr r0,[r5,#0xc]; bl String_CopyChars; ldr r2,[r5,#0xc]; adds r0,r5; adds r1,r4; movs r3,#0; bl SetStringTemplateArg(0x0200B384); pop {r3,r4,r5,pc}` |
+| StringTemplate_SetRivalName | 0x0200B3F8 | 38b5051c101c0c1c | 与上对称,先 bl 0x02073F8 取 misc 再 bl RivalName getter;不直接钩,靠 getter 转换 |
+| SetStringTemplateArg | 0x0200B384 | f8b5051c28680e1c | 参数 (template, idx, String*, flag) |
+
+签名确认:String_ToChars(String* src, u16* dest, u32 maxLen),
+String_CopyChars(String* dest, const u16* src)。
+
+预设名表:Xzonn `texts/Pt/zh_Hans/opening_name.json`(文本库 421,
+90 条),去重 49 对,剔除菜单项じぶんできめる后 48 对,中日两侧
+均无碰撞(脚本核对);ジュン→阿驯。`tools/gen_preset_names.py`
+用 CharTable.txt 编码生成 `src/preset_names.h`(1536 字节)。
+文本 421 保持中文(选择列表中文显示,靠 setter 反查存日文)。
+
+钩子路由:劲敌 getter 走 arm9 loading stub(选择子 2,stub 由
+152 增至 164 字节,clang 实测;loader 本机 clang 估算约 128 字节,
+合计约 292/300,构建断言为准)。两个 setter 与主角对话钩为
+8 字节直跳 overlay(与记录钩子同级),假设起名/对话时模块已
+加载,**未实机验证**。setter 入口含 PC 相对 ldr,不重放,整段
+重实现;非预设名行为与原函数一致。

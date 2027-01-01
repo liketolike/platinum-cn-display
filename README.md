@@ -10,6 +10,9 @@ byte-compatible with the Japanese original and legality is unaffected.
 Record systems such as the Hall of Fame, TV programs, and the adventure
 log likewise store Japanese names and display Chinese names, so records
 stay readable when the save is loaded in the unmodified Japanese game.
+Preset player and rival names work the same way: the Chinese preset
+name is displayed (for example, the rival shows as the Chinese name
+for Jun) while the save keeps the Japanese preset name.
 
 Status: **not yet verified on real hardware or an emulator**. Builds run
 on GitHub Actions with static checks; in-game behavior still needs to be
@@ -36,17 +39,28 @@ Japanese-version addresses are documented in ADDRESSES.md):
 - The module is merged into Xzonn's pinyin overlay 0, with a stub in
   arm9 that guarantees it is loaded before first use and falls back to
   stock behavior on failure (see LOADING.md).
-- Text: species names (file 408) stay Chinese for display; in-game trade
-  preset nicknames (file 369) stay Japanese.
+- Preset player/rival names: the rival-name getter returns the Chinese
+  preset name for display (dialogue, TV, adventure log, rival battles);
+  the name setters convert a chosen Chinese preset back to Japanese
+  before storing; player-name dialogue shows the Chinese preset.
+  Screens that read the stored player name directly (trainer card,
+  continue screen, battle intro) still show Japanese by design, since
+  converting there would write Chinese names into save data. Custom
+  kana names are stored and shown unchanged.
+- Text: species names (file 408) and preset names (file 421) stay
+  Chinese for display; in-game trade preset nicknames (file 369) stay
+  Japanese.
 
 ## Requirements
 
 - The original ROM is Japanese Pokémon Platinum
   (MD5 `8271f64f5c7fb299adf937a8be6d8c88`); apply the build artifact
   `Patch-Pt.xzp` with NitroPatcher.
-- **Do not give Pokémon Chinese nicknames**, and do not rename the
-  player, rival, or boxes in Chinese: those are outside the scope of
-  this patch and would be stored as garbled text in the save.
+- **Do not give Pokémon Chinese nicknames**, and do not rename boxes
+  in Chinese: those are outside the scope of this patch and would be
+  stored as garbled text in the save. For the player and rival, use a
+  preset name (displayed in Chinese, stored in Japanese) or a kana
+  name (shown as-is).
 - Records already created with the stock translation patch cannot be
   repaired retroactively.
 
