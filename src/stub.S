@@ -9,8 +9,9 @@
 @ (continue flow, field, ...).  A trampoline straight into the module
 @ would jump into unloaded memory.
 @
-@ Solution: the two entry trampolines (0x02073E58 / 0x02074560, 8 bytes
-@ each, see hooks.S) point here instead of into the module.  This stub
+@ Solution: the entry trampolines (0x02073E58 / 0x02074560 main hooks
+@ and 0x02027420 rival-name getter, 8 bytes each, see hooks.S) point
+@ here instead of into the module. Selector: 0=get, 1=set, 2=rival.  This stub
 @ lives in arm9 itself, in the 0x020F8834 zero area shared with Xzonn's
 @ pinyin loader (300 bytes total, loader capped at 0x12C by
 @ gen4_binaries.py).  On the first hooked call it loads overlay 0 once,
@@ -54,9 +55,10 @@
 @      Pt frees roughly 40-56 bytes if space is tight.
 @
 @ Register contract: entered by tail jump from the entry trampolines
-@ with r0=mon, r1=param, r2=dest/value, lr=original caller, r3 already
-@ clobbered by the trampoline (neither internal function takes an
-@ argument in r3).  All argument registers and lr are preserved across
+@ with the original arguments in r0-r2 (main hooks: r0=mon, r1=param,
+@ r2=dest/value; rival getter: r0=misc), lr=original caller, r3
+@ already clobbered by the trampoline (none of the hooked functions
+@ takes an argument in r3).  All argument registers and lr are preserved across
 @ the load; the hook / original function is reached by tail jump with
 @ the original stack pointer, so return goes straight to the caller.
 @
@@ -93,6 +95,9 @@
 #ifndef ND_HOOK_SET_ADDR
 #define ND_HOOK_SET_ADDR 0x02270110      @ PLACEHOLDER: NameDisplay_SetValue
 #endif
+#ifndef ND_HOOK_RIVAL_ADDR
+#define ND_HOOK_RIVAL_ADDR 0x02270210    @ PLACEHOLDER: NameDisplay_RivalName
+#endif
 #ifndef ND_FS_LOAD_OVERLAY_ADDR
 #define ND_FS_LOAD_OVERLAY_ADDR 0x020C82F8
 #endif
@@ -108,10 +113,14 @@ NameDisplay_StubGet:
     .thumb_func
 NameDisplay_StubSet:
     movs r3, #1                 @ selector: set
-    @ fall through
+    b .Lstub_common
+    .global NameDisplay_StubRivalName
+    .thumb_func
+NameDisplay_StubRivalName:
+    movs r3, #2                 @ selector: rival-name getter
 .Lstub_common:
     push {r0, r1, r2, r3, r4, lr}   @ 24 bytes: keeps sp 8-byte aligned
-    ldr r4, .Lstate_addr
+    adr r4, .Lstate
     ldr r0, [r4]
     cmp r0, #2
     beq .Ldispatch              @ already loaded (latched)
@@ -119,7 +128,8 @@ NameDisplay_StubSet:
     beq .Lfallback              @ re-entrant call while loading: retail
     @ No magic pre-check: Pinyin_LoadOnce is idempotent and returns
     @ success immediately if overlay 60 already loaded overlay 0; the
-    @ magic check after the call covers both paths.
+    @ magic check after the call covers both paths. Only the top byte
+    @ of the magic word is compared, to fit the zero area.
     movs r0, #1
     str r0, [r4]                @ state = loading
 #ifdef ND_STUB_DIRECT_FS
@@ -134,8 +144,8 @@ NameDisplay_StubSet:
     beq .Lload_failed
     ldr r0, .Lmagic_addr
     ldr r0, [r0]
-    ldr r1, .Lmagic_value
-    cmp r0, r1
+    lsrs r0, r0, #24
+    cmp r0, #0x4E               @ top byte of ND_MODULE_MAGIC 0x4E445350
     bne .Lload_failed
 #ifdef ND_STUB_DIRECT_FS
     @ Prevent overlay 60's static init from loading overlay 0 again.
@@ -152,24 +162,19 @@ NameDisplay_StubSet:
     str r0, [r4]                @ state = not loaded; retry next call
     @ fall through to fallback
 .Lfallback:
+    adr r2, .Lfallback_offsets
     ldr r3, [sp, #12]           @ selector
-    cmp r3, #0
-    bne .Lfallback_set
-    adr r3, .Lreplay_get
-    adds r3, #1                 @ Thumb bit
-    b .Lstore_target
-.Lfallback_set:
-    adr r3, .Lreplay_set
-    adds r3, #1
+    lsls r3, r3, #1
+    ldrh r3, [r2, r3]
+    adr r2, .Lfallback_base
+    adds r3, r3, r2
+    adds r3, r3, #1             @ Thumb bit
     b .Lstore_target
 .Ldispatch:
+    adr r2, .Lhook_table
     ldr r3, [sp, #12]           @ selector
-    cmp r3, #0
-    bne .Ldispatch_set
-    ldr r3, .Lhook_get
-    b .Lstore_target
-.Ldispatch_set:
-    ldr r3, .Lhook_set
+    lsls r3, r3, #2
+    ldr r3, [r2, r3]
 .Lstore_target:
     str r3, [sp, #12]           @ overwrite saved selector with target
     ldr r3, [sp, #20]           @ saved lr (Thumb-1 pop cannot restore lr)
@@ -178,6 +183,7 @@ NameDisplay_StubSet:
     add sp, #4                  @ skip saved-lr slot
     bx r3
     .align 2
+.Lfallback_base:
 .Lreplay_get:
     @ Replay BoxPokemon_GetDataInternal entry bytes (see hooks.S), with
     @ original arguments and lr; its epilogue returns to the caller.
@@ -194,22 +200,30 @@ NameDisplay_StubSet:
     adds r1, r0, #0
     ldr r3, .Lorig_set
     bx r3
+.Lreplay_rival:
+    @ Reimplement MiscSaveBlock_RivalName (misc + 0x724).
+    ldr r1, .Lrival_offset
+    adds r0, r0, r1
+    bx lr
 
     .align 2
-.Lstate_addr:
-    .word .Lstate
+.Lfallback_offsets:
+    .hword .Lreplay_get - .Lfallback_base
+    .hword .Lreplay_set - .Lfallback_base
+    .hword .Lreplay_rival - .Lfallback_base
+    .hword 0
 .Lmagic_addr:
     .word ND_MODULE_MAGIC_ADDR
-.Lmagic_value:
-    .word ND_MODULE_MAGIC
 .Lorig_get:
     .word 0x02073E58 + 8 + 1
 .Lorig_set:
     .word 0x02074560 + 8 + 1
-.Lhook_get:
+.Lrival_offset:
+    .word 0x724
+.Lhook_table:
     .word ND_HOOK_GET_ADDR + 1
-.Lhook_set:
     .word ND_HOOK_SET_ADDR + 1
+    .word ND_HOOK_RIVAL_ADDR + 1
 #ifdef ND_STUB_DIRECT_FS
 .Lfs_load_overlay:
     .word ND_FS_LOAD_OVERLAY_ADDR
