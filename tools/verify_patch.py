@@ -80,8 +80,11 @@ def main() -> None:
     overlay_name = find("overlay_0000.bin")
     check("overlay_0000.bin present", overlay_name is not None)
     overlay = zf.read(overlay_name)
-    check("module magic in overlay", b"PDND" in overlay,
-          f"overlay size {len(overlay)}")
+    # Magic word 0x4E445350 ('NDSP', hooks.S / stub.S) stored
+    # little-endian, so the bytes in the file are b'PSDN'.
+    magic = struct.pack("<I", 0x4E445350)
+    check("module magic in overlay", magic in overlay,
+          f"overlay size {len(overlay)} magic offset {overlay.find(magic)}")
 
     # Text banks: 369 must equal the Japanese original, 408 must differ.
     try:
