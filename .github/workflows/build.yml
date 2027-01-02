@@ -74,6 +74,16 @@ jobs:
           uv venv --python 3.12
           uv pip install -r requirements.txt
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Regenerate name tables and diff against repository
+        run: |
+          python3 repo/tools/gen_jp_names.py \
+            xzonn/texts/DP/zh_Hans/monsname.json \
+            xzonn/files/CharTable.txt /tmp/jp_species_names.h
+          diff -u repo/src/jp_species_names.h /tmp/jp_species_names.h
+          python3 repo/tools/gen_preset_names.py \
+            xzonn/texts/Pt/zh_Hans/opening_name.json \
+            xzonn/files/CharTable.txt /tmp/preset_names.h
+          diff -u repo/src/preset_names.h /tmp/preset_names.h
       - name: Integrate name-display module
         run: |
           python3 repo/tools/integrate.py --xzonn xzonn --repo repo
@@ -84,14 +94,17 @@ jobs:
         run: |
           python3 repo/tools/gen_stub_addrs.py \
             --overlay-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_0000.elf \
-            --out xzonn/asm/pinyin_keyboard/overlay_ldr/src/nd_addrs.h
+            --out xzonn/asm/pinyin_keyboard/overlay_ldr/src/nd_addrs.h \
+            --symbols-out /tmp/nd_symbols.json
       - name: Build Platinum patch
         working-directory: xzonn
         run: make Pt
       - name: Verify patch (static checks)
         run: |
           python3 repo/tools/verify_patch.py \
-            --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn
+            --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn \
+            --symbols /tmp/nd_symbols.json \
+            --loader-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_ldr.elf
           ls -l xzonn/out/Patch-Pt.xzp
           sha256sum xzonn/out/Patch-Pt.xzp
       - name: Upload patch artifact
