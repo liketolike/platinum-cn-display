@@ -15,6 +15,10 @@ for melonDS testing, see TESTING.md):
   decoding (with loader symbols);
 - record prologue instruction pattern in the overlay (r3/lr/r4/sp
   restoring sequence, three copies);
+- no BLX-immediate in the overlay targets a Thumb game import
+  (build #5 defined the imports as addr|1, so every module call
+  encoded as BLX and switched to ARM state in Thumb code:
+  black screen on continue, freeze after naming);
 - overlay table (overarm9.bin) base/size/sinit for overlays 0/60;
 - text banks 369/408/421 entry counts and golden SHA-256 (build #4,
   pinned Xzonn commit; update the constants when the pin or the
@@ -99,6 +103,13 @@ CALL_SITES = (
     (0x0202BFF4, 0x0202C0F4, "NameDisplay_JournalGetOnlineEventTrade"),
 )
 ORIG_ENTRY8 = (0x02073E60, 0x02074568, 0x0200B3DC)
+# Thumb game functions imported by the module (even addresses).
+# Calls to them must encode as BL, never BLX-immediate.
+THUMB_IMPORTS = {
+    0x0200B1B4, 0x0202391C, 0x020239E4, 0x0200220C, 0x0202DB50,
+    0x0204A5D8, 0x020294DC, 0x0206C638, 0x0206CEF8, 0x0202C0F4,
+    0x0200B384,
+}
 
 failures = []
 
@@ -296,6 +307,26 @@ def main() -> None:
     check("record prologues restore r3 (pattern x3)",
           overlay.count(prologue_pattern) == 3,
           f"found {overlay.count(prologue_pattern)}")
+
+    # Module calls to Thumb game imports must be BL, not BLX.
+    # Scan the overlay for BLX-immediate encodings whose target is
+    # one of the imports; also require at least one BL to an import
+    # so a scan that finds nothing cannot pass vacuously.
+    blx_hits, bl_hits = [], 0
+    for off in range(0, len(overlay) - 3, 2):
+        hw2 = struct.unpack_from("<H", overlay, off + 2)[0]
+        if hw2 >> 11 not in (0b11111, 0b11101):
+            continue
+        target = bl_target(overlay, off, base=OVERLAY_LO)
+        if target in THUMB_IMPORTS:
+            if hw2 >> 11 == 0b11101:
+                blx_hits.append((OVERLAY_LO + off, target))
+            else:
+                bl_hits += 1
+    check("no BLX into Thumb game imports", not blx_hits,
+          " ".join(f"{s:#010x}->{t:#010x}" for s, t in blx_hits))
+    check("module calls Thumb imports via BL", bl_hits > 0,
+          f"{bl_hits} BL call sites")
 
     # Loading stub in the arm9 zero area.
     zero = at(LOADER_LO, 0x12C)

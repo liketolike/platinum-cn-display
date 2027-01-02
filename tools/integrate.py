@@ -26,18 +26,26 @@ REPLAY_ENTRIES = {
 
 SYMBOLS_Pt_EXTRA = """
 /* Name-display module imports (JP Platinum, see ADDRESSES.md and
-   RECORD_ADDRESSES.md in the name-display repository). */
-MessageLoader_GetSpeciesName = 0x0200B1B4|1;
-String_CopyChars = 0x0202391C|1;
-String_ToChars = 0x020239E4|1;
-CharCode_Compare = 0x0200220C|1;
-HallOfFame_AddEntry_Orig = 0x0202DB50|1;
-CopyPokemonToFrontierMon_Orig = 0x0204A5D8|1;
-PhotoPokemon_SetDataFromMon_Orig = 0x020294DC|1;
-FieldSystem_SaveTVSegment = 0x0206C638|1;
-TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8|1;
-JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4|1;
-SetStringTemplateArg = 0x0200B384|1;
+   RECORD_ADDRESSES.md in the name-display repository).
+   CRITICAL: these Thumb functions must be defined at their EVEN
+   addresses, exactly like Xzonn's own imports above. Defining an
+   absolute symbol as addr|1 gives it no Thumb marking, so GNU ld
+   encodes every call as BLX-immediate, switching the CPU to ARM
+   state inside Thumb game code - build #5 black-screened on
+   continue and froze after naming for exactly this reason
+   (17 BLX call sites in the artifact). Even absolute symbols
+   encode as BL and stay in Thumb state. */
+MessageLoader_GetSpeciesName = 0x0200B1B4;
+String_CopyChars = 0x0202391C;
+String_ToChars = 0x020239E4;
+CharCode_Compare = 0x0200220C;
+HallOfFame_AddEntry_Orig = 0x0202DB50;
+CopyPokemonToFrontierMon_Orig = 0x0204A5D8;
+PhotoPokemon_SetDataFromMon_Orig = 0x020294DC;
+FieldSystem_SaveTVSegment = 0x0206C638;
+TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8;
+JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4;
+SetStringTemplateArg = 0x0200B384;
 """
 
 # Code appended to scripts/gen4_binaries.py. Writes the arm9-side
