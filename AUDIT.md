@@ -262,3 +262,39 @@ align16(ram+size+bss),verify 新增此门。overlay 16 末端
   addr|1 导入/_start 未定义)跑 gen_stub_addrs 全参通过;
   旧门逻辑对同一 ELF 报 undefined=['_start'] 复现失败。
   未推送、未实机。
+
+## 构建 #9 失败:BLX 仍在 + pl_msg 黄金不符(两根因均已定位)
+
+- 现象:strict verify 2 FAIL:golden pl_msg.narc mismatch;
+  17 处 BLX 仍在(run 53266741928,commit 30f8584)。
+  _start 白名单生效,loader+stub 285/300。
+- BLX 根因:导入已 addr|1 仍 BLX,奇偶理论被证伪。差异在
+  符号类型:Xzonn 导入是 naked 空函数定义(STT_FUNC Thumb,
+  native_namein.c IMPORT 宏),值被 symbols_Pt.ld 覆盖为
+  addr|1,同链接编 BL;本模块只有 extern(NOTYPE),绝对赋值
+  后仍 NOTYPE,GNU ld --use-blx 按 ARM 编 BLX。#5 偶+extern
+  与 #9 奇+extern 均 BLX,与此吻合。
+- BLX 修复:新增 src/imports.c,11 导入全部 naked+used 定义
+  (仿 Xzonn,含当前未被调用的 CharCode_Compare),保留
+  addr|1;integrate.py 拷贝清单与 C_SRCS 加入 imports.c;
+  verify 新增门:overlay ELF 11 导入必须存在且 STT_FUNC+
+  SHN_ABS+精确 addr|1(旧门缺失/NOTYPE 时空过),仓库门断言
+  imports.c 恰好 naked 定义这 11 个。变异新增 NOTYPE 导入、
+  缺失导入、imports.c 删 naked 三例。
+- pl_msg 根因:不是文本变化。bank 4 嵌入 7 字符版本串
+  (XZ_PATCH_VERSION=commit SHA,merge_messages.py
+  version[:7]),每 commit 必变。实证:#3/#4/#5 产物 pl_msg
+  仅 bank 4 字节 64..77 不同,其余 708 bank 逐字节相同;
+  旧黄金注释"#4/#5 逐字节相同"有误,整包黄金永不可能过。
+- pl_msg 修复:pl_msg.narc 移出整包黄金,改逐 bank 黄金
+  (709 bank 哈希由 #5 产物生成嵌入 verify),bank 4 以
+  长度 136+版本字段掩码哈希钉住;不符时打印实际整包
+  sha256 与 differing bank 列表。黄金不符另打印实际哈希。
+  变异:他 bank 翻转、bank4 版本字段外翻转须拦截,版本
+  字段内翻转须放行(正例)。
+- 本地验证:clang ARMv5TE Thumb 编译全部 C/汇编零警告,
+  imports.o 11 符号全 STT_FUNC Thumb 值;verify 对 #3/#4/#5
+  产物 pl_msg 逐 bank 全 PASS;变异 harness 54/54 全拦截
+  (含新增 5 例);integrate dry-run 通过。本地无 ARM GNU
+  ld,naked 定义使 ld 编 BL 仍属强假设(Xzonn 同链接实证),
+  待 CI 构建 BLX 扫描门定论。未推送、未实机。
