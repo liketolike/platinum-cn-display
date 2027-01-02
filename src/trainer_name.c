@@ -109,6 +109,9 @@ static void StoreName(u16 *dest, const String *str)
         return;
     u16 buf[TRAINER_NAME_LEN];
     const u16 *jp;
+    int k;
+    for (k = 0; k < TRAINER_NAME_LEN; k++)
+        buf[k] = CHAR_EOS; /* never read uninitialised stack */
     String_ToChars(str, buf, TRAINER_NAME_LEN);
     buf[TRAINER_NAME_LEN - 1] = CHAR_EOS;
     jp = LookupPreset(buf, 1);
@@ -116,6 +119,8 @@ static void StoreName(u16 *dest, const String *str)
         CopyChars8(dest, jp);
     } else {
         int i, seenEos = 0;
+        for (i = 0; i < TRAINER_NAME_LEN; i++)
+            dest[i] = CHAR_EOS; /* no stale save bytes if copy fails */
         String_ToChars(str, dest, TRAINER_NAME_LEN);
         /* Pad after the terminator so no stale bytes stay in the
          * save name field. */
@@ -149,7 +154,14 @@ void NameDisplay_SetPlayerNameFromString(void *info, const String *str)
 /* StringTemplate_SetPlayerName replacement: dialogue shows the
  * Chinese preset name. Reimplements the original: copy name chars
  * into the template's scratch String (offset 0xC), then register it
- * as template argument idx with flag 0. */
+ * as template argument idx with flag 0. The 0xC offset is not an
+ * assumption from the US decompilation alone: the JP entry bytes
+ * at 0x0200B3D4 disassemble to ldr r0,[r5,#0xc] before
+ * String_CopyChars and ldr r2,[r5,#0xc] before SetStringTemplateArg
+ * (ADDRESSES.md), and pret's struct StringTemplate has templateBuf
+ * at +0xC (maxArgs/heapID/args/templateBuf). The NULL guard below
+ * only covers a template whose scratch was never allocated, which
+ * the original would dereference. */
 void NameDisplay_SetPlayerNameTemplate(void *template, int idx, const void *info)
 {
     if (!template || !info)
@@ -157,6 +169,8 @@ void NameDisplay_SetPlayerNameTemplate(void *template, int idx, const void *info
     const u16 *stored = (const u16 *)info;
     const u16 *cn = LookupPreset(stored, 0);
     String *scratch = *(String **)((u8 *)template + 0xC);
+    if (!scratch)
+        return;
     String_CopyChars(scratch, cn ? cn : stored);
     SetStringTemplateArg(template, idx, scratch, 0);
 }

@@ -10,8 +10,11 @@
  * Hook styles, chosen to minimise trampoline risk:
  *  - Call-site BL rewrite (wrapper calls the original entry directly,
  *    no replay needed): HallOfFame_AddEntry, CopyPokemonToFrontierMon,
- *    PhotoPokemon_SetDataFromMon (2 sites), TV save inner BL,
- *    JournalEntry_GetOnlineEventTrade.
+ *    PhotoPokemon_SetDataFromMon (2 sites), TV save inner BL.
+ *  - Call-site BL rewrite to the arm9 loading stub (selector 6,
+ *    dispatch table entry 6): JournalEntry_GetOnlineEventTrade,
+ *    reachable from the journal auto-display on continue before
+ *    the module is otherwise loaded.
  *  - Program-table pointer rewrite: TV display.
  *  - Entry trampoline (12 bytes, push {r3,lr} prologue in hooks.S,
  *    replay stub generated at build time from the original entry
@@ -84,7 +87,11 @@ void NameDisplay_HallOfFameGetEntry(const void *hallOfFame, int entryIndex,
     u16 species = Rd16(pc, 0x10);
     if (nickname && species != 0) {
         u16 stored[11], shown[11];
+        int j;
+        for (j = 0; j < 11; j++)
+            stored[j] = 0xFFFF; /* never read uninitialised stack */
         String_ToChars(nickname, stored, 11);
+        stored[10] = 0xFFFF;
         NameDisplay_ConvertForDisplay(species, stored, shown, 11);
         String_CopyChars(nickname, shown);
     }
@@ -125,14 +132,26 @@ void NameDisplay_PhotoSetData(void *photoMon, void *mon, u8 xPos, u8 yPos, s8 pr
 }
 
 /* ---- 4. TV "Rate That Name Change" ---- */
-/* Known residual (no hook added): the other TV segments store
- * species + hasNickname and only copy the nickname when nicknamed
- * (pret TVSegment_TryGetPokemonNickname). That static helper does
- * not clear its destination when there is no nickname, so a reused
- * segment struct can carry stale nickname bytes into the save even
- * though display ignores them while hasNickname is false. Its JP
- * address is not verified, so no hook is added blindly; see
- * DESIGN.md known omissions and TESTING.md TV checks. Likewise
+/* Known residual (no hook added, analysed 2027-01-02 third
+ * round): the other TV segments store species + hasNickname and
+ * only copy the nickname when nicknamed (pret
+ * TVSegment_TryGetPokemonNickname, 5 call sites in tv_segment.c).
+ * That static helper does not clear its destination when there is
+ * no nickname. Per-caller destination analysis: two callers write
+ * directly into the TVBroadcast save struct (stale bytes are the
+ * previous broadcast's true nickname), one writes into a
+ * MI_CpuClear32'd CaptureAttempt (zeros), and two write into an
+ * uninitialised stack TVSegmentData union (RibbonMaster,
+ * YourPokemonCorner; stack garbage, a retail bug). Crucially the
+ * helper only ever copies the stored nickname when hasNickname is
+ * set, and the read hook returns a true nickname unchanged, so
+ * this path can never introduce a Chinese-encoded species name
+ * into the save; the stale field is dead while hasNickname is
+ * false and display ignores it. Fixing the stack-garbage cases
+ * would need the helper's unverified JP address or five new
+ * direct-overlay call-site rewrites, which is not justified for a
+ * dead field; see DESIGN.md known omissions and TESTING.md TV
+ * checks. Likewise
  * GBA-migrated Pokemon display their stored (Japanese/foreign)
  * name in Pal Park paths that read the nickname field directly;
  * documented known omission, not hooked. */
@@ -174,9 +193,11 @@ int NameDisplay_TVLoadMessage(void *fieldSystem, void *template_, void *episode)
      * RAM, a plausible species, and a terminator inside the nickname
      * field. Any failure leaves memory untouched and runs the
      * original (Japanese name shown, nothing corrupted). */
+    /* Upper bound written as a subtraction so a corrupt details
+     * value near 0xFFFFFFFF cannot wrap the sum back into range. */
     if (details && ((u32)details & 3) == 0 &&
         (u32)details >= 0x02000000 &&
-        (u32)details + 8 + 0x06 + 22 <= 0x02400000)
+        (u32)details <= 0x02400000 - (8 + 0x06 + 22))
         seg = details + 8;
     if (!seg)
         return TVSegment_LoadMessage_RateThatNameChange_Orig(fieldSystem, template_, episode);
@@ -245,7 +266,11 @@ void *NameDisplay_JournalCreateGTS(u16 *otName, u8 otGender, u16 *pokemonName,
 }
 
 /* Display unpack: dest is a RAM copy, converting it cannot pollute
- * the save. */
+ * the save. Reached through loading-stub selector 6 (the BL site
+ * 0x0202BFF4 is rewritten to the stub, not here): the journal
+ * auto-display on continue can unpack online events before any
+ * party/box read has loaded the module, so this wrapper must not
+ * be entered directly from arm9. */
 void NameDisplay_JournalGetOnlineEventTrade(u8 *onlineEvent, void *dest)
 {
     if (!dest) {

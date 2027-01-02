@@ -38,10 +38,15 @@
 @ Record trampolines enter the overlay directly (no stub selector:
 @ the arm9 zero area cannot fit three more fallback replays). Their
 @ callers (PC Hall of Fame, trade room, GTS) are only reachable
-@ in-game after party/box data has been read through the main get
-@ hook, which loads the module first; see AUDIT.md. If the module
-@ load itself failed earlier, these paths are not safe - accepted
-@ residual risk, load failure is not expected in normal play.
+@ in-game, after the main-menu continue render has already called
+@ StringTemplate_SetPlayerName through the stub and loaded the
+@ module (pret RenderContinueOption; new-game naming loads it via
+@ the setters). The one record path reachable before that - the
+@ journal online-event unpack on the continue auto-display - goes
+@ through stub selector 6 instead. If the module load itself
+@ failed and latched earlier, the remaining direct paths are not
+@ safe - accepted residual risk, load failure is not expected in
+@ normal play; see AUDIT.md.
 @ Their *_Orig replay stubs are generated at build time from the
 @ original 12 entry bytes (tools/integrate.py, with instruction
 @ sanity checks) into replay_gen.S; they are not in this file.
@@ -50,9 +55,10 @@
     .thumb
 
 @ --- Module magic word + hook dispatch table: stub.S checks the
-@ magic after loading overlay 0, then dispatches through this table
+@ magic on every dispatch, then dispatches through this table
 @ (selector order: get, set, rival getter, rival setter, player
-@ setter, player dialogue). Keeping the table in the overlay saves
+@ setter, player dialogue, journal unpack). Keeping the table in
+@ the overlay saves
 @ arm9 zero-area space in the stub. Magic address is exported to
 @ the stub build via generated nd_addrs.h; the table follows it.
     .section .text.name_display_magic, "ax", %progbits
@@ -66,6 +72,7 @@ NameDisplay_Magic:
     .word NameDisplay_SetRivalName + 1
     .word NameDisplay_SetPlayerNameFromString + 1
     .word NameDisplay_SetPlayerNameTemplate + 1
+    .word NameDisplay_JournalGetOnlineEventTrade + 1
 
 @ --- Main-hook replay wrappers (called from C hooks as *_Orig) ---
     .section .text.name_display_replay, "ax", %progbits

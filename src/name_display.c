@@ -164,6 +164,15 @@ static void GetChineseName(u32 species, u16 *buf)
         if (species == sCnCacheSpecies)
             return;
     }
+    /* Prefill with terminators: if the loader ever fails to write
+     * (heap exhaustion inside MessageLoader), the result is an empty
+     * name instead of uninitialised stack bytes being displayed,
+     * cached and compared against. */
+    {
+        int i;
+        for (i = 0; i < MON_NAME_LEN + 1; i++)
+            buf[i] = CHAR_EOS;
+    }
     MessageLoader_GetSpeciesName(species, HEAP_ID_SYSTEM, buf);
     buf[MON_NAME_LEN] = CHAR_EOS;
     /* Normalise padding after the terminator before caching. */
@@ -234,10 +243,17 @@ u32 NameDisplay_GetValue(BoxPokemon *boxMon, int param, void *dest)
         /* Bad egg: fill the Chinese bad-egg name directly for all
          * three params (pret original also looks it up; see header). */
         GetChineseName(SPECIES_BAD_EGG, nameBuf);
+    } else if (species >= JP_SPECIES_NAME_COUNT && !hasNickname && !isEgg) {
+        /* Corrupt species with no nickname: do NOT delegate to the
+         * original, whose nickname branch would index the text bank
+         * with the out-of-range species. The stored nickname field
+         * is not reachable from here, so show the bad-egg name. */
+        GetChineseName(SPECIES_BAD_EGG, nameBuf);
     } else if (hasNickname || species == 0 || species >= JP_SPECIES_NAME_COUNT) {
-        /* Real nickname, empty slot, or corrupt species: show the
-         * stored nickname as-is; never index the text bank with an
-         * out-of-range species. */
+        /* Real nickname or empty slot: show the stored nickname
+         * as-is. A corrupt species reaching here has a nickname or
+         * is an egg, so the original copies the nickname / egg name
+         * and never looks the species up. */
         return BoxPokemon_GetValue_Orig(boxMon, param, dest);
     } else {
         /* Not nicknamed: Chinese species name from the (Chinese)
@@ -341,6 +357,9 @@ void NameDisplay_SetValue(BoxPokemon *boxMon, int param, const void *value)
     if (param == MON_DATA_NICKNAME_STRING ||
         param == MON_DATA_NICKNAME_STRING_AND_FLAG) {
         u16 raw[MON_NAME_LEN + 1];
+        int i;
+        for (i = 0; i < MON_NAME_LEN + 1; i++)
+            raw[i] = CHAR_EOS; /* never read uninitialised stack */
         String_ToChars((const String *)value, raw, MON_NAME_LEN + 1);
         raw[MON_NAME_LEN] = CHAR_EOS;
         CopyName11(input, raw);
