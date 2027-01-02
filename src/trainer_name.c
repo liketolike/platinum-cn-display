@@ -14,9 +14,23 @@
  *   TrainerInfo_SetNameFromString 0x02025A94  setter, via loading stub
  *   StringTemplate_SetPlayerName  0x0200B3D4  dialogue, via loading stub
  *
- * The rival getter has exactly two callers in arm9 (dialogue template
- * and rival battle setup), both copy the returned chars immediately,
- * so returning a pointer into the const table is safe. The setters and
+ * The rival getter's direct callers in pret/pokeplatinum are
+ * StringTemplate_SetRivalName (src/string_template.c, dialogue
+ * template) and Trainer_Encounter (src/trainer_data.c, rival battle
+ * setup); both copy the returned chars immediately
+ * (String_CopyChars / CharCode_Copy) and neither stores the pointer,
+ * so returning a pointer into the const table is safe. Overlay
+ * callers (journal display, frontier script commands, TV segments,
+ * field script commands) reach the getter only through
+ * StringTemplate_SetRivalName, so overlay residency does not affect
+ * the getter hook, which lives in arm9 via the loading stub. In the
+ * JP arm9 binary the getter has exactly two BL call sites
+ * (0x0200B404 inside StringTemplate_SetRivalName and 0x02078A66 in
+ * the rival-battle Trainer_Encounter; see ADDRESSES.md call-graph
+ * scan). Overlay-resident callers have not been enumerated from
+ * the binary; the pret evidence above covers the indirect paths.
+ * Rival name in dialogue and rival battles remains a mandatory
+ * emulator test (TESTING.md). The setters and
  * the dialogue hook are reimplemented in full (their entry bytes are
  * overwritten by trampolines and contain PC-relative loads, so they
  * are not replayed); original behaviour for non-preset names is
@@ -51,6 +65,8 @@ enum {
 /* side 0 = Japanese (stored), side 1 = Chinese (displayed). */
 static const u16 *LookupPreset(const u16 *name, int fromSide)
 {
+    if (!name)
+        return NULL;
     /* Bounded compare: a stored name without a terminator within its
      * 8-u16 field must not scan past the field. */
     int i, j;
@@ -77,6 +93,8 @@ static void CopyChars8(u16 *dest, const u16 *src)
  * stored Japanese name untouched. */
 const u16 *NameDisplay_RivalName(const void *misc)
 {
+    if (!misc)
+        return NULL;
     const u16 *stored = (const u16 *)((const u8 *)misc + RIVAL_NAME_OFFSET);
     const u16 *cn = LookupPreset(stored, 0);
     return cn ? cn : stored;
@@ -87,6 +105,8 @@ const u16 *NameDisplay_RivalName(const void *misc)
  * (custom kana names, exactly like the original setters). */
 static void StoreName(u16 *dest, const String *str)
 {
+    if (!dest || !str)
+        return;
     u16 buf[TRAINER_NAME_LEN];
     const u16 *jp;
     String_ToChars(str, buf, TRAINER_NAME_LEN);
@@ -112,6 +132,8 @@ static void StoreName(u16 *dest, const String *str)
 /* MiscSaveBlock_SetRivalName replacement. */
 void NameDisplay_SetRivalName(void *misc, const String *str)
 {
+    if (!misc)
+        return;
     StoreName((u16 *)((u8 *)misc + RIVAL_NAME_OFFSET), str);
 }
 
@@ -119,6 +141,8 @@ void NameDisplay_SetRivalName(void *misc, const String *str)
  * field of TrainerInfo). */
 void NameDisplay_SetPlayerNameFromString(void *info, const String *str)
 {
+    if (!info)
+        return;
     StoreName((u16 *)info, str);
 }
 
@@ -128,6 +152,8 @@ void NameDisplay_SetPlayerNameFromString(void *info, const String *str)
  * as template argument idx with flag 0. */
 void NameDisplay_SetPlayerNameTemplate(void *template, int idx, const void *info)
 {
+    if (!template || !info)
+        return;
     const u16 *stored = (const u16 *)info;
     const u16 *cn = LookupPreset(stored, 0);
     String *scratch = *(String **)((u8 *)template + 0xC);

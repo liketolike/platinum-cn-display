@@ -52,6 +52,8 @@ static u32 Rd32(const u8 *p, int off) { return *(const u32 *)(p + off); }
  * HallOfFamePokemon 0x3C: species +0, nickname +0x0C (u16[11]). */
 void NameDisplay_HallOfFameAddEntry(void *hallOfFame, const void *party, const void *date)
 {
+    if (!hallOfFame)
+        return;
     HallOfFame_AddEntry_Orig(hallOfFame, party, date);
     u8 *hof = (u8 *)hallOfFame;
     int next = (int)Rd32(hof, 0x2AA8);
@@ -94,6 +96,8 @@ void NameDisplay_HallOfFameGetEntry(const void *hallOfFame, int entryIndex,
  * the read hook shows Chinese; no display conversion needed. */
 void NameDisplay_CopyToFrontierMon(void *frontierMon, void *mon)
 {
+    if (!frontierMon)
+        return;
     CopyPokemonToFrontierMon_Orig(frontierMon, mon);
     u8 *fm = (u8 *)frontierMon;
     u16 species = Rd16(fm, 0) & 0x7FF;
@@ -108,6 +112,8 @@ void NameDisplay_CopyToFrontierMon(void *frontierMon, void *mon)
 /* PhotoPokemon 0x38: species +0x08, nickname +0x0A (u16[11]). */
 void NameDisplay_PhotoSetData(void *photoMon, void *mon, u8 xPos, u8 yPos, s8 priority)
 {
+    if (!photoMon)
+        return;
     PhotoPokemon_SetDataFromMon_Orig(photoMon, mon, xPos, yPos, priority);
     u8 *pm = (u8 *)photoMon;
     u16 species = Rd16(pm, 0x08);
@@ -119,12 +125,27 @@ void NameDisplay_PhotoSetData(void *photoMon, void *mon, u8 xPos, u8 yPos, s8 pr
 }
 
 /* ---- 4. TV "Rate That Name Change" ---- */
+/* Known residual (no hook added): the other TV segments store
+ * species + hasNickname and only copy the nickname when nicknamed
+ * (pret TVSegment_TryGetPokemonNickname). That static helper does
+ * not clear its destination when there is no nickname, so a reused
+ * segment struct can carry stale nickname bytes into the save even
+ * though display ignores them while hasNickname is false. Its JP
+ * address is not verified, so no hook is added blindly; see
+ * DESIGN.md known omissions and TESTING.md TV checks. Likewise
+ * GBA-migrated Pokemon display their stored (Japanese/foreign)
+ * name in Pal Park paths that read the nickname field directly;
+ * documented known omission, not hooked. */
 /* Segment 0x1C: species +0, nickname +0x06 (u16[11]).
  * Save side: replaces the inner BL to FieldSystem_SaveTVSegment
  * (0x0206CEF0); r3 = segment at that point. Convert in place on the
  * caller's stack segment, then tail into the original save. */
 void NameDisplay_TVSaveSegment(void *fieldSystem, int programType, int segmentId, void *segment)
 {
+    if (!segment) {
+        FieldSystem_SaveTVSegment(fieldSystem, programType, segmentId, segment);
+        return;
+    }
     u8 *seg = (u8 *)segment;
     u16 species = Rd16(seg, 0);
     u16 buf[11];
@@ -227,6 +248,10 @@ void *NameDisplay_JournalCreateGTS(u16 *otName, u8 otGender, u16 *pokemonName,
  * the save. */
 void NameDisplay_JournalGetOnlineEventTrade(u8 *onlineEvent, void *dest)
 {
+    if (!dest) {
+        JournalEntry_GetOnlineEventTrade_Orig(onlineEvent, dest);
+        return;
+    }
     JournalEntry_GetOnlineEventTrade_Orig(onlineEvent, dest);
     u8 *d = (u8 *)dest;
     u16 buf[12];

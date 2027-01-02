@@ -30,8 +30,11 @@
 @   bx r3
 @   nop                 (padding)
 @   .word prologue|1
-@ The prologues below pop {r3,lr} and branch to the C wrapper, which
-@ then sees the original arguments, stack (incl. 5th arg) and lr.
+@ The prologues below restore r3/lr/sp exactly and branch to the C
+@ wrapper, which then sees the original arguments, stack (incl.
+@ 5th arg) and lr. r3 is a live argument in all three functions
+@ (Hall of Fame pcMon pointer, journal pokemonGender); an earlier
+@ prologue overwrote r3 with the wrapper address - do not regress.
 @ Record trampolines enter the overlay directly (no stub selector:
 @ the arm9 zero area cannot fit three more fallback replays). Their
 @ callers (PC Hall of Fame, trade room, GTS) are only reachable
@@ -98,23 +101,24 @@ BoxPokemon_SetValue_Orig:
     .section .text.name_display_prologue, "ax", %progbits
     .align 2
 @ Each prologue: stack on entry is [saved r3][saved lr] from the
-@ 12-byte trampoline. Restore r3/lr/sp exactly, preserve r4 (via
-@ the saved-r3 stack slot), and jump to the C wrapper through a
-@ literal pool word so link distance cannot break the branch.
+@ 12-byte trampoline. Restore r0-r3, lr, sp and r4 exactly and jump
+@ to the C wrapper through ip (caller-saved scratch, not an
+@ argument) loaded from a literal pool word, so link distance
+@ cannot break the branch. Stack after push {r4}:
+@ [saved r4][saved r3][saved lr], hence the #8/#4 offsets.
     .macro ND_PROLOGUE name, wrapper
     .global \name
     .thumb_func
 \name:
-    ldr r3, [sp]                @ restore r3 argument
-    str r4, [sp]                @ save r4 in the freed slot
-    ldr r4, [sp, #4]            @ saved lr
+    push {r4}
+    ldr r4, [sp, #8]            @ saved lr
     mov lr, r4
+    ldr r3, [sp, #4]            @ restore r3 argument
     ldr r4, .L\name\()_wrapper
-    str r4, [sp, #4]            @ wrapper address into lr slot
-    ldr r4, [sp]                @ restore r4
-    add sp, #4
-    pop {r3}                    @ wrapper address
-    bx r3
+    mov ip, r4
+    pop {r4}                    @ restore r4
+    add sp, #8                  @ drop saved r3/lr slots
+    bx ip
     .align 2
 .L\name\()_wrapper:
     .word \wrapper + 1

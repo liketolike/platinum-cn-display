@@ -23,7 +23,18 @@
 @ progress (interrupt/task), it replays the overwritten entry bytes and
 @ tail-jumps to the original function, i.e. it degrades to retail
 @ behaviour instead of crashing.  A failed load is retried on the next
-@ hooked call (state is reset to 0, not latched).
+@ hooked call (stub state reset to 0); the loader cookie caps the
+@ number of FS_LoadOverlay attempts (see Pinyin_LoadOnce in
+@ tools/integrate.py: magic=not loaded, 1=loading, 0=loaded,
+@ magic+1/magic+2=failed attempts, magic+3=latched failure), so a
+@ permanently failing load cannot retry-storm the filesystem, and a
+@ concurrent overlay-60 static-init load cannot double-load overlay 0:
+@ whichever path starts first marks the cookie "loading" and the other
+@ path observes it and does not call FS_LoadOverlay again.  Stub state
+@ and loader cookie stay consistent: the stub only latches "loaded"
+@ after LoadOnce success plus the full magic check; every failure or
+@ re-entrant path leaves the stub state at 0 (retry) while the cookie
+@ alone decides whether another FS attempt is allowed.
 @
 @ Integration requirements (build side, not done here):
 @   1. Append the name-display module to Xzonn's pinyin overlay 0 (same
@@ -101,11 +112,10 @@
 #define ND_FS_LOAD_OVERLAY_ADDR 0x020C82F8
 #endif
 
-@ BL targets into original functions at entry+8 are absolute linker
-@ symbols provided by symbols_Pt.ld (tools/integrate.py):
-@ ND_ORIG_GET_ENTRY8=0x02073E60, ND_ORIG_SET_ENTRY8=0x02074568,
-@ ND_ORIG_TEMPLATE_ENTRY8=0x0200B3DC. A literal BL target in the
-@ source would be encoded as a raw offset, hence the symbols.
+@ Fallback replay tails jump to the original functions at entry+8
+@ through literal pool words (0x02073E61 / 0x02074569 / 0x0200B3DD,
+@ Thumb bit set) with ldr/bx, never BL, so the original lr saved by
+@ the replayed entry push is the only return path.
 
     .section .text.name_display_stub, "ax", %progbits
     .align 2
@@ -139,18 +149,23 @@ NameDisplay_StubSet:
 NameDisplay_StubGet:
     movs r3, #0                 @ selector: get
 .Lstub_common:
+    .global NameDisplay_StubCommon
+NameDisplay_StubCommon:
     push {r0, r1, r2, r3, r4, lr}   @ 24 bytes: keeps sp 8-byte aligned
-    adr r4, .Lstate
-    ldr r0, [r4]
-    cmp r0, #2
-    beq .Ldispatch              @ already loaded (latched)
+    adr r4, .Lfallback_offsets   @ state halfword is at table+6
+    ldrh r0, [r4, #6]
     cmp r0, #1
     beq .Lfallback              @ re-entrant call while loading: retail
+    bhi .Ldispatch              @ state 2 = already loaded (latched)
     @ No magic pre-check: Pinyin_LoadOnce is idempotent and returns
     @ success immediately if overlay 60 already loaded overlay 0; the
-    @ full magic check after the call covers both paths.
+    @ full magic check after the call covers both paths. The cookie
+    @ inside LoadOnce (magic/1/0/magic+n) prevents a concurrent
+    @ overlay-60 static-init load from double-loading overlay 0 and
+    @ caps failed FS attempts; this stub state only tracks
+    @ not-loaded/loading/loaded for dispatch vs fallback.
     movs r0, #1
-    str r0, [r4]                @ state = loading
+    strh r0, [r4, #6]           @ state = loading
 #ifdef ND_STUB_DIRECT_FS
     movs r0, #0                 @ MI_PROCESSOR_ARM9
     movs r1, #0                 @ overlay id 0 (pinyin + this module)
@@ -172,27 +187,26 @@ NameDisplay_StubGet:
     movs r1, #0
     str r1, [r0]
 #endif
-.Lmark_loaded:
     movs r0, #2
-    str r0, [r4]                @ state = loaded
-    b .Ldispatch
-.Lload_failed:
-    movs r0, #0
-    str r0, [r4]                @ state = not loaded; retry next call
-    @ fall through to fallback
-.Lfallback:
-    adr r2, .Lfallback_offsets
-    ldr r3, [sp, #12]           @ selector
-    ldrb r3, [r2, r3]           @ byte offset + 1 (Thumb bit)
-    adr r2, .Lfallback_base
-    adds r3, r3, r2
-    b .Lstore_target
+    strh r0, [r4, #6]           @ state = loaded
+    @ fall through to dispatch
 .Ldispatch:
     ldr r2, .Lmagic_addr
     ldr r3, [sp, #12]           @ selector
     lsls r3, r3, #2
     adds r3, #4                 @ table follows the magic word
     ldr r3, [r2, r3]
+    b .Lstore_target
+.Lload_failed:
+    movs r0, #0
+    strh r0, [r4, #6]           @ state = not loaded; retry next call
+    @ fall through to fallback (the loader cookie caps FS retries)
+.Lfallback:
+    adr r2, .Lfallback_offsets
+    ldr r3, [sp, #12]           @ selector
+    ldrb r3, [r2, r3]           @ offset from table + 1 (Thumb bit)
+    adds r3, r3, r2
+    @ fall through to store_target
 .Lstore_target:
     str r3, [sp, #12]           @ overwrite saved selector with target
     ldr r3, [sp, #20]           @ saved lr (Thumb-1 pop cannot restore lr)
@@ -201,23 +215,46 @@ NameDisplay_StubGet:
     add sp, #4                  @ skip saved-lr slot
     bx r3
     .align 2
-.Lfallback_base:
+@ Fallback offset table + stub state, placed immediately before the
+@ replay blocks: each offset byte is (replay - table + 1), so the
+@ fallback path needs no separate base computation, and the state
+@ halfword occupies what would otherwise be alignment padding.
+@ State: 0=not loaded, 1=loading, 2=loaded.
+    .global NameDisplay_StubFallbackOffsets
+NameDisplay_StubFallbackOffsets:
+.Lfallback_offsets:
+    .byte .Lreplay_get - .Lfallback_offsets + 1
+    .byte .Lreplay_set - .Lfallback_offsets + 1
+    .byte .Lreplay_rival - .Lfallback_offsets + 1
+    .byte .Lreplay_rival_setter - .Lfallback_offsets + 1
+    .byte .Lreplay_player_setter - .Lfallback_offsets + 1
+    .byte .Lreplay_player_template - .Lfallback_offsets + 1
+    .global NameDisplay_StubState
+NameDisplay_StubState:
+.Lstate:
+    .hword 0
+    .global NameDisplay_StubFallbackBase
+NameDisplay_StubFallbackBase:
 .Lreplay_get:
     @ Replay BoxPokemon_GetDataInternal entry bytes (see hooks.S), with
     @ original arguments and lr; its epilogue returns to the caller.
-    @ BL (not BX) into entry+8: the replayed push saved the original
-    @ lr on the stack and the epilogue pops it into pc.
+    @ ldr/bx into entry+8 (not BL): the replayed push saved the
+    @ original lr on the stack and the original epilogue pops it into
+    @ pc, so lr must not be overwritten here and the return path must
+    @ not depend on the epilogue form beyond that saved lr.
     push {r4, r5, r6, r7, lr}
     sub sp, #0xc
     str r1, [sp, #4]
     adds r1, r0, #0
-    bl ND_ORIG_GET_ENTRY8
+    ldr r3, .Lorig_get_entry8
+    bx r3
 .Lreplay_set:
     push {r3, r4, r5, r6, r7, lr}
     sub sp, #0x50
     str r1, [sp, #4]
     adds r1, r0, #0
-    bl ND_ORIG_SET_ENTRY8
+    ldr r3, .Lorig_set_entry8
+    bx r3
 .Lreplay_rival:
     @ Reimplement MiscSaveBlock_RivalName (misc + 0x724).
     ldr r1, .Lrival_offset
@@ -227,13 +264,13 @@ NameDisplay_StubGet:
     @ Reimplement MiscSaveBlock_SetRivalName: store the String chars
     @ at misc + 0x724 (original preset conversion skipped on load
     @ failure; a Chinese preset chosen in that state would be stored
-    @ as-is, exactly like the stock translation patch).
+    @ as-is, exactly like the stock translation patch). Falls through
+    @ into the shared setter body; the player setter entry is the
+    @ shared body itself.
     ldr r3, .Lrival_offset
     adds r0, r0, r3
-    b .Lsetter_common
 .Lreplay_player_setter:
     @ Reimplement TrainerInfo_SetNameFromString (name at info + 0).
-    b .Lsetter_common
 .Lsetter_common:
     movs r3, r0                  @ dest
     movs r0, r1                  @ String
@@ -244,22 +281,16 @@ NameDisplay_StubGet:
 .Lreplay_player_template:
     @ Replay StringTemplate_SetPlayerName entry bytes (no PC-relative
     @ instructions: push {r3,r4,r5,lr}; movs r5,r0; movs r0,r2;
-    @ movs r4,r1), then continue at entry+8.
+    @ movs r4,r1), then continue at entry+8 via ldr/bx (not BL, for
+    @ the same saved-lr reason as the main-hook replays).
     push {r3, r4, r5, lr}
     movs r5, r0
     movs r0, r2
     movs r4, r1
-    bl ND_ORIG_TEMPLATE_ENTRY8
+    ldr r3, .Lorig_template_entry8
+    bx r3
 
     .align 2
-.Lfallback_offsets:
-    .byte .Lreplay_get - .Lfallback_base + 1
-    .byte .Lreplay_set - .Lfallback_base + 1
-    .byte .Lreplay_rival - .Lfallback_base + 1
-    .byte .Lreplay_rival_setter - .Lfallback_base + 1
-    .byte .Lreplay_player_setter - .Lfallback_base + 1
-    .byte .Lreplay_player_template - .Lfallback_base + 1
-    .hword 0
 .Lmagic_addr:
     .word ND_MODULE_MAGIC_ADDR
 .Lmagic_value:
@@ -268,14 +299,18 @@ NameDisplay_StubGet:
     .word 0x724
 .Lstring_to_chars:
     .word 0x020239E4 + 1
+.Lorig_get_entry8:
+    .word 0x02073E58 + 8 + 1
+.Lorig_set_entry8:
+    .word 0x02074560 + 8 + 1
+.Lorig_template_entry8:
+    .word 0x0200B3D4 + 8 + 1
 #ifdef ND_STUB_DIRECT_FS
 .Lfs_load_overlay:
     .word ND_FS_LOAD_OVERLAY_ADDR
 .Lloader_cookie_addr:
     .word ND_LOADER_COOKIE_ADDR
 #endif
-.Lstate:
-    .word 0                     @ 0=not loaded, 1=loading, 2=loaded
     .global NameDisplay_StubEnd
 NameDisplay_StubEnd:
 
