@@ -532,8 +532,11 @@ def main() -> None:
                 f"data/{group.font_archive}",
                 f"overlay/overlay_{group.overlay_id:04d}.bin"}
         print(f"[verify] candidate expected_files: {sorted(set(names))}")
-        check("file list exact, no duplicates", core <= set(names),
-              f"bootstrap core missing={sorted(core - set(names))}")
+        duplicates = sorted({n for n in names if names.count(n) > 1})
+        check("file list exact, no duplicates",
+              core <= set(names) and len(names) == len(set(names)),
+              f"bootstrap core missing={sorted(core - set(names))} "
+              f"duplicates={duplicates}")
     else:
         check("file list exact, no duplicates",
               set(names) == EXPECTED_FILES
