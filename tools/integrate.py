@@ -38,6 +38,9 @@ FieldSystem_SaveTVSegment = 0x0206C638|1;
 TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8|1;
 JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4|1;
 SetStringTemplateArg = 0x0200B384|1;
+ND_ORIG_GET_ENTRY8 = 0x02073E60;
+ND_ORIG_SET_ENTRY8 = 0x02074568;
+ND_ORIG_TEMPLATE_ENTRY8 = 0x0200B3DC;
 """
 
 # Code appended to scripts/gen4_binaries.py. Writes the arm9-side
@@ -90,39 +93,40 @@ def install_name_display(group, game, main, table):
     write(offset, struct.pack("<HHI", 0x4B00, 0x4718, loader_symbols[stub] | 1),
           f"main trampoline -> {stub}")
 
-  # Rival-name getter: 8-byte trampoline to the loading stub
-  # (selector 2), like the main hooks. Original entry bytes verified.
-  offset = 0x02027420 - ARM9_BASE
-  if bytes(arm9[offset:offset + 8]) != bytes.fromhex("014940187047c046"):
-    raise ValueError(f"unexpected rival getter entry bytes: {bytes(arm9[offset:offset + 8]).hex()}")
-  write(offset, struct.pack("<HHI", 0x4B00, 0x4718,
-                            loader_symbols["NameDisplay_StubRivalName"] | 1),
-        "rival getter trampoline -> NameDisplay_StubRivalName")
-
-  # Trainer-name direct trampolines (8 bytes, r3 clobbered; none of
-  # these functions takes an argument in r3): name setters and the
-  # player-name dialogue template. Entry bytes verified first.
-  for addr, wrapper, expect in (
-    (0x0202742C, "NameDisplay_SetRivalName", "021c081c0249034b"),
-    (0x02025A94, "NameDisplay_SetPlayerNameFromString", "024b021c081c111c"),
-    (0x0200B3D4, "NameDisplay_SetPlayerNameTemplate", "38b5051c101c0c1c"),
+  # Trainer-name trampolines (8 bytes, r3 clobbered; none of these
+  # functions takes an argument in r3): rival getter/setter, player
+  # setter and player-name dialogue all go through the arm9 loading
+  # stub (selectors 2-5), never straight into the overlay, so using
+  # a preset name before the module is loaded cannot crash.
+  # Original entry bytes verified first.
+  for addr, stub, expect in (
+    (0x02027420, "NameDisplay_StubRivalName", "014940187047c046"),
+    (0x0202742C, "NameDisplay_StubRivalSetter", "021c081c0249034b"),
+    (0x02025A94, "NameDisplay_StubPlayerSetter", "024b021c081c111c"),
+    (0x0200B3D4, "NameDisplay_StubPlayerTemplate", "38b5051c101c0c1c"),
   ):
     offset = addr - ARM9_BASE
     if bytes(arm9[offset:offset + 8]) != bytes.fromhex(expect):
       raise ValueError(f"unexpected entry bytes at {addr:#010x}: {bytes(arm9[offset:offset + 8]).hex()}")
-    write(offset, struct.pack("<HHI", 0x4B00, 0x4718, symbols[wrapper] | 1),
-          f"trainer-name trampoline -> {wrapper}")
+    write(offset, struct.pack("<HHI", 0x4B00, 0x4718,
+                              loader_symbols[stub] | 1),
+          f"trainer-name trampoline -> {stub}")
 
   # Record entry trampolines: 12 bytes, push {r3,lr} preserves the
   # live r3 argument; prologue in the overlay pops and branches.
-  for addr, prologue in (
-    (0x0202DD9C, "NameDisplay_HallGetPrologue"),
-    (0x0202BCC4, "NameDisplay_JournalTradePrologue"),
-    (0x0202BD94, "NameDisplay_JournalGTSPrologue"),
+  # Original entry bytes verified first (JP arm9, see
+  # RECORD_ADDRESSES.md). These enter the overlay directly: their
+  # callers are only reachable in-game after the main get hook has
+  # loaded the module (see AUDIT.md residual-risk note).
+  for addr, prologue, expect in (
+    (0x0202DD9C, "NameDisplay_HallGetPrologue", "f8b5051c0e1c171c1c1c002d"),
+    (0x0202BCC4, "NameDisplay_JournalTradePrologue", "f8b5071c06980d1c00921e1c"),
+    (0x0202BD94, "NameDisplay_JournalGTSPrologue", "f8b5071c06980d1c00921e1c"),
   ):
     offset = addr - ARM9_BASE
-    print(f"[name-display] record entry {addr:#010x} original bytes "
-          f"{bytes(arm9[offset:offset + 12]).hex()}")
+    if bytes(arm9[offset:offset + 12]) != bytes.fromhex(expect):
+      raise ValueError(f"unexpected record entry bytes at {addr:#010x}: "
+                       f"{bytes(arm9[offset:offset + 12]).hex()}")
     write(offset, struct.pack("<HHHHI", 0xB508, 0x4B01, 0x4718, 0x46C0,
                               symbols[prologue] | 1),
           f"record trampoline -> {prologue}")
@@ -182,6 +186,7 @@ def gen_replay(xzonn: Path, dest: Path, dry: bool) -> None:
         "    .syntax unified",
         "    .thumb",
         '    .section .text.name_display_replay_gen, "ax", %progbits',
+        "    .align 2",
     ]
     for symbol, addr in REPLAY_ENTRIES.items():
         entry = bytes(arm9[addr - ARM9_BASE: addr - ARM9_BASE + 12])
@@ -194,6 +199,7 @@ def gen_replay(xzonn: Path, dest: Path, dry: bool) -> None:
                     f"at {addr:#010x}; manual replay needed")
         print(f"[integrate] replay {symbol} entry {addr:#010x}: {entry.hex()}")
         out += [
+            "    .align 2",
             f"    .global {symbol}",
             "    .thumb_func",
             f"{symbol}:",
