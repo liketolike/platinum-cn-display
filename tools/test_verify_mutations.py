@@ -27,16 +27,17 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import game_config as gc  # noqa: E402
 import verify_patch as vp  # noqa: E402
 
-ARM9_BASE, OVERLAY_LO, LOADER_LO = vp.ARM9_BASE, vp.OVERLAY_LO, vp.LOADER_LO
-HOOK_ORDER = [
-    "NameDisplay_GetValue", "NameDisplay_SetValue",
-    "NameDisplay_RivalName", "NameDisplay_SetRivalName",
-    "NameDisplay_SetPlayerNameFromString",
-    "NameDisplay_SetPlayerNameTemplate",
-    "NameDisplay_JournalGetOnlineEventTrade",
-]
+ARM9_BASE = vp.ARM9_BASE
+# Per-game values, rebound in main() from --game (default Pt).
+CFG, GROUP = gc.load_game("Pt")
+OVERLAY_LO, LOADER_LO = GROUP.overlay_addr, GROUP.loader_addr
+HOOK_ORDER = CFG.hooks
+OVERLAY_NAME = f"overlay/overlay_{GROUP.overlay_id:04d}.bin"
+MSG_NAME = f"data/{GROUP.msg_archive}"
+BOOTSTRAP = False
 
 
 def make_elf(text_addr, text_bytes, symbols):
@@ -104,18 +105,39 @@ class Harness:
         self.derive_baseline()
 
     def derive_baseline(self):
-        arm9, overlay = self.files["arm9.bin"], self.files["overlay/overlay_0000.bin"]
+        # Synthetic uncompressed arm9: decompressed body + tail, so
+        # main-section offsets are file offsets for every game
+        # (HGSS ships compressed). Loader payload offset is tracked
+        # separately for autoload-loader games.
+        raw = self.files["arm9.bin"]
+        body = vp.blz_decompress(raw[:-12]) or raw[:-12]
+        self.files["arm9.bin"] = body + raw[-12:]
+        arm9_main, sections = vp.parse_arm9(self.files["arm9.bin"])
+        settings = body.find(bytes.fromhex("2106c0dedec00621"),
+                             0, 0x8000) - 0x1C
+        data_begin = struct.unpack_from("<I", body, settings + 8)[0]
+        payload = data_begin - ARM9_BASE
+        self.loader_file_off = LOADER_LO - ARM9_BASE
+        for ram, data, _bss in sections[1:]:
+            if ram == LOADER_LO:
+                self.loader_file_off = payload
+            payload += len(data)
+        arm9, overlay = arm9_main, self.files[OVERLAY_NAME]
         magic_off = overlay.find(struct.pack("<I", vp.MAGIC))
         self.magic = OVERLAY_LO + magic_off
         dispatch = struct.unpack_from(
             f"<{len(HOOK_ORDER)}I", overlay, magic_off + 4)
         hooks = dict(zip(HOOK_ORDER, dispatch))
         journal = hooks.get("NameDisplay_JournalGetOnlineEventTrade", 0)
-        if not journal & 1 or not OVERLAY_LO <= (journal & ~1) < OVERLAY_LO + len(overlay):
+        if "journal" in CFG.features and (
+                not journal & 1
+                or not OVERLAY_LO <= (journal & ~1)
+                < OVERLAY_LO + len(overlay)):
             # Artifact predates the 7-entry dispatch: recover the
             # journal hook from its (old) direct BL site.
             hooks["NameDisplay_JournalGetOnlineEventTrade"] = \
-                vp.bl_target(arm9, 0x0202BFF4 - ARM9_BASE)[0] | 1
+                vp.bl_target(arm9, CFG.journal_bl_site[0]
+                             - ARM9_BASE)[0] | 1
         prologues, wrappers = {}, {}
         for addr, symbol, wrapper in vp.RECORD_TRAMPOLINES:
             target = struct.unpack_from(
@@ -126,10 +148,12 @@ class Harness:
         for site, _orig, wrapper in vp.CALL_SITES:
             wrappers[wrapper] = vp.bl_target(
                 arm9, site - ARM9_BASE)[0] | 1
-        wrappers["NameDisplay_JournalGetOnlineEventTrade"] = \
-            hooks["NameDisplay_JournalGetOnlineEventTrade"]
-        wrappers["NameDisplay_TVLoadMessage"] = struct.unpack_from(
-            "<I", arm9, 0x020EF67C - ARM9_BASE)[0]
+        if "journal" in CFG.features:
+            wrappers["NameDisplay_JournalGetOnlineEventTrade"] = \
+                hooks["NameDisplay_JournalGetOnlineEventTrade"]
+        if CFG.tv_table_ptr:
+            wrappers["NameDisplay_TVLoadMessage"] = struct.unpack_from(
+                "<I", arm9, CFG.tv_table_ptr - ARM9_BASE)[0]
         self.symbols = {"hooks": hooks, "prologues": prologues,
                         "wrappers": wrappers, "magic": self.magic,
                         "hook_order": HOOK_ORDER}
@@ -139,28 +163,33 @@ class Harness:
             + [("NameDisplay_Magic", self.magic, 0, 1)]
             + [(n, a, 2, 0xFFF1) for n, a in vp.MODULE_IMPORT_DEFS.items()])
         self.write_elfs()
-        zero = arm9[LOADER_LO - ARM9_BASE: LOADER_LO - ARM9_BASE + 0x12C]
+        zero = self.files["arm9.bin"][
+            self.loader_file_off:self.loader_file_off
+            + GROUP.loader_cap].ljust(GROUP.loader_cap, b"\0")
         self.zero = zero
         # Locate fallback offset table: odd offsets to distinct
         # in-range targets followed by a zero state byte, validated
         # by the get/set replay templates at the first two targets
         # (a bare offset-pattern search finds false tables in code).
         self.table_addr = None
-        for count in (7, 6):
-            for off in range(0x12C - count - 1):
+        for count in (CFG.selector_count, CFG.selector_count - 1):
+            for off in range(GROUP.loader_cap - count - 1):
                 offs = zero[off:off + count]
                 targets = [LOADER_LO + off + b for b in offs]
                 if not (all(b & 1 for b in offs)
                         and len(set(targets)) == count
-                        and all(LOADER_LO <= (x & ~1) < LOADER_LO + 0x12C
+                        and all(LOADER_LO <= (x & ~1)
+                                < LOADER_LO + GROUP.loader_cap
                                 for x in targets)
                         and zero[off + count:off + count + 1] == b"\0"):
                     continue
                 def body(target):
                     o = (target & ~1) - LOADER_LO
                     return zero[o:o + 8]
-                if body(targets[0])[:8] == bytes.fromhex("f0b583b00191011c") \
-                        and body(targets[1])[:8] == bytes.fromhex("f8b594b00191011c"):
+                if body(targets[0])[:8] == bytes.fromhex(
+                        CFG.stub_trampolines[0][2]) \
+                        and body(targets[1])[:8] == bytes.fromhex(
+                            CFG.stub_trampolines[1][2]):
                     self.table_addr = LOADER_LO + off
                     self.fallback_targets = targets
                     self.fallback_count = count
@@ -169,17 +198,24 @@ class Harness:
                 break
         assert self.table_addr, "fallback table not found"
         table = self.files["overarm9.bin"]
-        e60 = [struct.unpack_from("<8I", table, o)
-               for o in range(0, len(table), 32)
-               if struct.unpack_from("<I", table, o)[0] == 60][0]
-        self.load_once = struct.unpack_from(
-            "<I", arm9, e60[4] - ARM9_BASE)[0]
+        if GROUP.inject_overlay_id >= 0:
+            e60 = [struct.unpack_from("<8I", table, o)
+                   for o in range(0, len(table), 32)
+                   if struct.unpack_from("<I", table, o)[0]
+                   == GROUP.inject_overlay_id][0]
+            self.load_once = struct.unpack_from(
+                "<I", arm9, e60[4] - ARM9_BASE)[0]
+        else:
+            # LazyMain is the loader entry; LoadOnce follows it.
+            # Exact address only needs to be in loader range for
+            # the synthetic ELF gate.
+            self.load_once = LOADER_LO + 0x21
         self.write_loader_elf()
         self.commit = json.loads(
             self.files["metadata.json"])["nameDisplayCommit"]
 
     def write_elfs(self, overlay_symbols=None):
-        overlay = bytearray(self.files["overlay/overlay_0000.bin"])
+        overlay = bytearray(self.files[OVERLAY_NAME])
         # Synthetic ELF carries the current dispatch table even if
         # the artifact predates it, so ELF gates test cleanly.
         struct.pack_into(
@@ -194,21 +230,24 @@ class Harness:
         (self.tmp / "symbols.json").write_text(json.dumps(self.symbols))
 
     def write_loader_elf(self, extra=(), type_override=None):
-        arm9 = self.files["arm9.bin"]
+        arm9, _sections = vp.parse_arm9(self.files["arm9.bin"])
         symbols = []
         for addr, symbol in vp.STUB_TRAMPOLINES:
             target = struct.unpack_from("<I", arm9, addr - ARM9_BASE + 4)[0]
             stype = (type_override or {}).get(symbol, 2)
             symbols.append((symbol, target, stype, 1))
-        journal_target = vp.bl_target(
-            arm9, vp.JOURNAL_BL_SITE[0] - ARM9_BASE)[0]
-        symbols.append((vp.JOURNAL_BL_SITE[2], journal_target | 1, 2, 1))
+        if vp.JOURNAL_BL_SITE:
+            journal_target = vp.bl_target(
+                arm9, vp.JOURNAL_BL_SITE[0] - ARM9_BASE)[0]
+            symbols.append((vp.JOURNAL_BL_SITE[2],
+                            journal_target | 1, 2, 1))
         symbols += [
             ("NameDisplay_StubFallbackOffsets", self.table_addr, 0, 1),
-            ("NameDisplay_StubState", self.table_addr + 7, 0, 1),
+            ("NameDisplay_StubState",
+             self.table_addr + CFG.selector_count, 0, 1),
             ("Pinyin_LoadOnce", self.load_once, 2, 1),
         ] + list(extra)
-        zero = arm9[LOADER_LO - ARM9_BASE: LOADER_LO - ARM9_BASE + 0x12C]
+        zero = self.zero
         (self.tmp / "loader.elf").write_bytes(
             make_elf(LOADER_LO, zero, symbols))
 
@@ -221,7 +260,9 @@ class Harness:
             if duplicate:
                 z.writestr(duplicate, (files or self.files)[duplicate])
         cmd = [sys.executable, str(self.repo / "tools/verify_patch.py"),
-               "--strict", "--xzp", str(xzp), "--xzonn", str(self.xzonn),
+               "--strict", "--game", CFG.game,
+               "--golden-mode", "bootstrap" if BOOTSTRAP else "require",
+               "--xzp", str(xzp), "--xzonn", str(self.xzonn),
                "--symbols", str(symbols or self.tmp / "symbols.json"),
                "--loader-elf", str(self.tmp / "loader.elf"),
                "--overlay-elf", str(self.tmp / "overlay.elf"),
@@ -261,11 +302,24 @@ def flip(files, name, offset, xor=0xFF):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--game", default="Pt", choices=sorted(gc.GAMES))
     ap.add_argument("--xzp", required=True)
     ap.add_argument("--xzonn", required=True)
     ap.add_argument("--repo", required=True)
     args = ap.parse_args()
+    global CFG, GROUP, OVERLAY_LO, LOADER_LO, HOOK_ORDER
+    global OVERLAY_NAME, MSG_NAME, BOOTSTRAP
+    CFG, GROUP = gc.load_game(args.game)
+    OVERLAY_LO, LOADER_LO = GROUP.overlay_addr, GROUP.loader_addr
+    HOOK_ORDER = CFG.hooks
+    OVERLAY_NAME = f"overlay/overlay_{GROUP.overlay_id:04d}.bin"
+    MSG_NAME = f"data/{GROUP.msg_archive}"
+    BOOTSTRAP = gc.load_golden(Path(args.repo), args.game) is None
+    vp.CFG, vp.GROUP = CFG, GROUP
+    vp.GOLDEN = gc.load_golden(Path(args.repo), args.game)
+    vp.__dict__.update(vp._derive(CFG, GROUP, vp.GOLDEN))
     h = Harness(Path(args.xzp), Path(args.xzonn), Path(args.repo))
+    loader_off = lambda a: h.loader_file_off + (a - LOADER_LO)  # noqa: E731
     arm9_off = lambda a: a - ARM9_BASE  # noqa: E731
     ov_off = lambda a: a - OVERLAY_LO  # noqa: E731
 
@@ -298,27 +352,31 @@ def main() -> None:
     # --- artifact identity ---
     h.expect("duplicate zip entry", "file list exact",
              duplicate="arm9.bin")
-    h.mutant("golden manifest byte flip", "golden file manifest",
-             lambda f: flip(f, "data/graphic/box.narc", 100))
-    h.mutant("other text bank byte flip", "pl_msg per-bank",
-             lambda f: flip(f, "data/msgdata/pl_msg.narc", 5000))
-    # Bank 4 version field (commit SHA) may change freely; the
-    # rest of bank 4 may not.
-    pl_msg = h.files["data/msgdata/pl_msg.narc"]
-    bank4_off = pl_msg.find(vp.narc_files(pl_msg)[vp.PL_MSG_VERSION_BANK])
-    assert bank4_off >= 0
-    h.mutant("bank 4 outside version field flip", "pl_msg per-bank",
-             lambda f: flip(f, "data/msgdata/pl_msg.narc",
-                            bank4_off + 100))
-    ver_files = {n: bytearray(d) for n, d in h.files.items()}
-    flip(ver_files, "data/msgdata/pl_msg.narc",
-         bank4_off + vp.PL_MSG_VERSION_FIELD[0])
-    _rc, ver_fails, _out = h.run_verify(
-        files={n: bytes(d) for n, d in ver_files.items()})
-    ver_ok = not any("pl_msg" in n for n in ver_fails)
-    h.results.append(("bank 4 version field flip allowed", ver_ok))
-    print(f"[mutation] {'CAUGHT' if ver_ok else 'MISSED'} "
-          "bank 4 version field flip allowed")
+    if BOOTSTRAP:
+        print("[mutation] NOTE bootstrap: golden-manifest mutants "
+              "skipped until golden data is pinned")
+    else:
+        golden_name = sorted(vp.GOLDEN_FILES)[0]
+        h.mutant("golden manifest byte flip", "golden file manifest",
+                 lambda f: flip(f, golden_name, 100))
+        h.mutant("other text bank byte flip", "msg per-bank",
+                 lambda f: flip(f, MSG_NAME, 5000))
+        msg = h.files[MSG_NAME]
+        bank_off = msg.find(
+            vp.narc_files(msg)[vp.GOLDEN["version_bank"]])
+        assert bank_off >= 0
+        h.mutant("version bank outside version field flip",
+                 "msg per-bank",
+                 lambda f: flip(f, MSG_NAME, bank_off + 100))
+        ver_files = {n: bytearray(d) for n, d in h.files.items()}
+        flip(ver_files, MSG_NAME,
+             bank_off + vp.GOLDEN["version_field"][0])
+        _rc, ver_fails, _out = h.run_verify(
+            files={n: bytes(d) for n, d in ver_files.items()})
+        ver_ok = not any("msg per-bank" in n for n in ver_fails)
+        h.results.append(("version field flip allowed", ver_ok))
+        print(f"[mutation] {'CAUGHT' if ver_ok else 'MISSED'} "
+              "version field flip allowed")
     def bad_commit(f):
         meta = json.loads(bytes(f["metadata.json"]))
         meta["nameDisplayCommit"] = "0" * 40
@@ -334,7 +392,7 @@ def main() -> None:
                          (hw2 & 0x07FF) | 0xE800)
     h.mutant("call site BL->BLX encoding", "(BL encoding)", callsite_blx)
 
-    overlay = h.files["overlay/overlay_0000.bin"]
+    overlay = h.files[OVERLAY_NAME]
     bl_sites = []
     for off in range(0, len(overlay) - 3, 2):
         decoded = vp.bl_target(overlay, off, base=OVERLAY_LO)
@@ -343,19 +401,19 @@ def main() -> None:
     if bl_sites:  # build #6+: module imports called via BL
         site, target = bl_sites[0]
         h.mutant("module BL->BLX to import", "no BLX into Thumb",
-                 lambda f: f["overlay/overlay_0000.bin"].__setitem__(
+                 lambda f: f[OVERLAY_NAME].__setitem__(
                      slice(ov_off(site), ov_off(site) + 4),
                      encode_bl(site, target, blx=True)))
         h.mutant("BL to unknown arm9 target", "BL targets whitelisted",
-                 lambda f: f["overlay/overlay_0000.bin"].__setitem__(
+                 lambda f: f[OVERLAY_NAME].__setitem__(
                      slice(ov_off(site), ov_off(site) + 4),
                      encode_bl(site, target + 2)))
         h.mutant("BL into ARM import", "no BL into ARM-state",
-                 lambda f: f["overlay/overlay_0000.bin"].__setitem__(
+                 lambda f: f[OVERLAY_NAME].__setitem__(
                      slice(ov_off(site), ov_off(site) + 4),
-                     encode_bl(site, 0x020C82F8)))
+                     encode_bl(site, CFG.fs_load_overlay)))
         h.mutant("BL into overlay BSS gap", "no BL/BLX into overlay BSS",
-                 lambda f: f["overlay/overlay_0000.bin"].__setitem__(
+                 lambda f: f[OVERLAY_NAME].__setitem__(
                      slice(ov_off(site), ov_off(site) + 4),
                      encode_bl(site, OVERLAY_LO + len(overlay) + 0x100)))
     else:  # build #5: imports are BLX; retarget one to a non-import
@@ -373,106 +431,153 @@ def main() -> None:
                  OVERLAY_LO + len(overlay) + 0x100, False)):
             h.mutant(label, expected,
                      lambda f, t=target, x=blx:
-                     f["overlay/overlay_0000.bin"].__setitem__(
+                     f[OVERLAY_NAME].__setitem__(
                          slice(ov_off(site), ov_off(site) + 4),
                          encode_bl(site, t, blx=x)))
 
     # --- prologues / replay wrappers / dispatch ---
     hall = h.symbols["prologues"]["NameDisplay_HallGetPrologue"] & ~1
-    trade = h.symbols["prologues"]["NameDisplay_JournalTradePrologue"] & ~1
-    def pool_swap(f):
-        a = bytes(f["overlay/overlay_0000.bin"][ov_off(hall) + 20:
-                                               ov_off(hall) + 24])
-        b = bytes(f["overlay/overlay_0000.bin"][ov_off(trade) + 20:
-                                               ov_off(trade) + 24])
-        f["overlay/overlay_0000.bin"][ov_off(hall) + 20:ov_off(hall) + 24] = b
-        f["overlay/overlay_0000.bin"][ov_off(trade) + 20:ov_off(trade) + 24] = a
-    h.mutant("prologue wrapper pools swapped", "wrapper pool", pool_swap)
+    if "NameDisplay_JournalTradePrologue" in h.symbols["prologues"]:
+        trade = h.symbols["prologues"][
+            "NameDisplay_JournalTradePrologue"] & ~1
+        def pool_swap(f):
+            a = bytes(f[OVERLAY_NAME][ov_off(hall) + 20:
+                                      ov_off(hall) + 24])
+            b = bytes(f[OVERLAY_NAME][ov_off(trade) + 20:
+                                      ov_off(trade) + 24])
+            f[OVERLAY_NAME][ov_off(hall) + 20:ov_off(hall) + 24] = b
+            f[OVERLAY_NAME][ov_off(trade) + 20:ov_off(trade) + 24] = a
+        h.mutant("prologue wrapper pools swapped", "wrapper pool",
+                 pool_swap)
     h.mutant("prologue sequence byte flip", "sequence + wrapper pool",
-             lambda f: flip(f, "overlay/overlay_0000.bin", ov_off(hall) + 12))
+             lambda f: flip(f, OVERLAY_NAME, ov_off(hall) + 12))
     def pool_drop_thumb(f):
-        ov = f["overlay/overlay_0000.bin"]
-        idx = bytes(ov).find(struct.pack("<I", 0x02073E61))
+        ov = f[OVERLAY_NAME]
+        idx = bytes(ov).find(struct.pack("<I", CFG.orig_entry8[0] | 1))
         ov[idx] &= 0xFE
     h.mutant("replay pool drops Thumb bit", "get replay wrapper",
              pool_drop_thumb)
     def record_pool_drop(f):
-        ov = f["overlay/overlay_0000.bin"]
-        idx = bytes(ov).find(struct.pack("<I", 0x0202DD9C + 13))
+        ov = f[OVERLAY_NAME]
+        idx = bytes(ov).find(struct.pack("<I", CFG.record_trampolines[0][0] + 13))
         ov[idx] &= 0xFE
     h.mutant("record replay pool drops Thumb bit", "record replay",
              record_pool_drop)
     def dispatch_swap(f):
-        ov = f["overlay/overlay_0000.bin"]
+        ov = f[OVERLAY_NAME]
         off = ov_off(h.magic) + 4
         a, b = bytes(ov[off:off + 4]), bytes(ov[off + 4:off + 8])
         ov[off:off + 4], ov[off + 4:off + 8] = b, a
     h.mutant("dispatch table order swapped", "dispatch table", dispatch_swap)
-    h.mutant("TV pointer even", "TV table pointer",
-             lambda f: f["arm9.bin"].__setitem__(
-                 arm9_off(0x020EF67C),
-                 f["arm9.bin"][arm9_off(0x020EF67C)] & 0xFE))
+    if CFG.tv_table_ptr:
+        h.mutant("TV pointer even", "TV table pointer",
+                 lambda f: f["arm9.bin"].__setitem__(
+                     arm9_off(CFG.tv_table_ptr),
+                     f["arm9.bin"][arm9_off(CFG.tv_table_ptr)] & 0xFE))
 
     # --- stub selectors / fallback / pools ---
     sel1 = struct.unpack_from(
         "<I", h.files["arm9.bin"], arm9_off(vp.STUB_TRAMPOLINES[1][0]) + 4)[0]
     h.mutant("stub selector immediate wrong", "loads selector 1",
              lambda f: f["arm9.bin"].__setitem__(
-                 arm9_off(sel1 & ~1), 2))
+                 loader_off(sel1 & ~1), 2))
     def selector_branch(f):
         hw2 = struct.unpack_from("<H", f["arm9.bin"],
-                                 arm9_off(sel1 & ~1) + 2)[0]
-        struct.pack_into("<H", f["arm9.bin"], arm9_off(sel1 & ~1) + 2,
+                                 loader_off(sel1 & ~1) + 2)[0]
+        struct.pack_into("<H", f["arm9.bin"], loader_off(sel1 & ~1) + 2,
                          hw2 + 1)
     h.mutant("stub selector branch retargeted", "one common path",
              selector_branch)
+    # Fallthrough shape (B3): with a journal entry present, Get
+    # (selector 0) must branch to common; replacing its branch
+    # with the common-path push (fallthrough shape) must fail.
+    # Without journal (HGSS) Get is the fallthrough entry and
+    # the template entry must branch instead.
+    if "journal" in CFG.features:
+        sel0 = struct.unpack_from(
+            "<I", h.files["arm9.bin"],
+            arm9_off(vp.STUB_TRAMPOLINES[0][0]) + 4)[0]
+        def get_fallthrough(f):
+            struct.pack_into("<H", f["arm9.bin"],
+                             loader_off(sel0 & ~1) + 2, 0xB51F)
+        h.mutant("stub Get fallthrough shape with journal present",
+                 "loads selector 0", get_fallthrough)
     get_block = h.fallback_targets[0] & ~1
     h.mutant("fallback get block push list flip", "fallback block get",
-             lambda f: flip(f, "arm9.bin", arm9_off(get_block), 0x01))
+             lambda f: flip(f, "arm9.bin", loader_off(get_block), 0x01))
     h.mutant("fallback state starts nonzero", "state starts 0",
              lambda f: f["arm9.bin"].__setitem__(
-                 arm9_off(h.table_addr) + 7, 1))
+                 loader_off(h.table_addr) + CFG.selector_count, 1))
     def fallback_swap(f):
-        off = arm9_off(h.table_addr)
+        off = loader_off(h.table_addr)
         f["arm9.bin"][off], f["arm9.bin"][off + 1] = \
             f["arm9.bin"][off + 1], f["arm9.bin"][off]
     h.mutant("fallback offset order swapped", "fallback block",
              fallback_swap)
     def pool_duplicate(f):
-        zero_off = arm9_off(LOADER_LO)
-        idx = bytes(f["arm9.bin"][zero_off:zero_off + 0x12C]).find(
-            struct.pack("<I", 0x724))
+        zero_off = h.loader_file_off
+        idx = bytes(f["arm9.bin"][
+            zero_off:zero_off + GROUP.loader_cap]).find(
+            struct.pack("<I", CFG.rival_offset))
         struct.pack_into("<I", f["arm9.bin"], zero_off + idx, vp.MAGIC)
     h.mutant("stub pool word replaced/duplicated", "pool word",
              pool_duplicate)
 
     # --- arm9 confinement / overlay table ---
-    h.mutant("arm9 stray byte flip", "diff confined",
-             lambda f: flip(f, "arm9.bin", arm9_off(0x02010000)))
-    h.mutant("trampoline overwrite runs long", "diff confined",
-             lambda f: flip(f, "arm9.bin", arm9_off(0x02073E58 + 8)))
-    def untouched_entry(f):
-        struct.pack_into("<I", f["overarm9.bin"], 32 * 3 + 4, 0x02000000)
-    h.mutant("untouched overlay entry changed", "untouched overlay",
-             untouched_entry)
+    if BOOTSTRAP:
+        print("[mutation] NOTE bootstrap: arm9-confinement and "
+              "untouched-entry mutants skipped until golden data "
+              "is pinned")
+    else:
+        h.mutant("arm9 stray byte flip", "diff confined",
+                 lambda f: flip(f, "arm9.bin", arm9_off(0x02010000)))
+        h.mutant("trampoline overwrite runs long", "diff confined",
+                 lambda f: flip(
+                     f, "arm9.bin",
+                     arm9_off(CFG.stub_trampolines[0][0] + 8)))
+    if not BOOTSTRAP:
+        def untouched_entry(f):
+            struct.pack_into("<I", f["overarm9.bin"], 32 * 3 + 4,
+                             0x02000000)
+        h.mutant("untouched overlay entry changed",
+                 "untouched overlay", untouched_entry)
     def overlay0_size(f):
-        size = struct.unpack_from("<I", f["overarm9.bin"], 8)[0]
-        struct.pack_into("<I", f["overarm9.bin"], 8, size + 4)
-    h.mutant("overlay 0 size inexact", "exact size", overlay0_size)
+        off = 32 * GROUP.overlay_id + 8
+        size = struct.unpack_from("<I", f["overarm9.bin"], off)[0]
+        struct.pack_into("<I", f["overarm9.bin"], off, size + 4)
+    h.mutant("module overlay size inexact", "exact size",
+             overlay0_size)
     def sinit_corrupt(f):
-        e0 = struct.unpack_from("<8I", f["overarm9.bin"], 0)
-        struct.pack_into("<I", f["overlay/overlay_0000.bin"],
+        e0 = struct.unpack_from(
+            "<8I", f["overarm9.bin"], 32 * GROUP.overlay_id)
+        struct.pack_into("<I", f[OVERLAY_NAME],
                          ov_off(e0[4]), 0x02000000)
-    h.mutant("overlay 0 sinit pointer corrupt", "sinit pointers",
+    h.mutant("module overlay sinit pointer corrupt",
+             "sinit pointers",
              sinit_corrupt)
+
+    # Field 7 compression semantics (B5): module overlay must be
+    # 0 (uncompressed), upstream overlays must match their retail
+    # mode (Pt/DP e7 == size, HGSS 0x01000000 | compressed len).
+    def module_e7(f):
+        struct.pack_into("<I", f["overarm9.bin"],
+                         32 * GROUP.overlay_id + 28, 0x01000014)
+    h.mutant("module overlay field7 compressed flag", "exact size",
+             module_e7)
+    def upstream_e7(f):
+        i = sorted(GROUP.upstream_overlay_indices.values())[0]
+        struct.pack_into("<I", f["overarm9.bin"], 32 * i + 28, 0)
+    h.mutant("upstream overlay field7 zeroed",
+             "ram/sinit/file unchanged", upstream_e7)
 
     def arena_low_off(f):
         # arm9 word holding arena-low (see verify gate): corrupt it
         # inside the allowed zero-area-adjacent range search is not
         # possible generically, so flip overlay 0 bss size instead:
         # arena-low expectation moves, the arm9 word no longer matches.
-        bss = struct.unpack_from("<I", f["overarm9.bin"], 12)[0]
-        struct.pack_into("<I", f["overarm9.bin"], 12, bss + 0x10)
+        off = 32 * GROUP.overlay_id + 12
+        bss = struct.unpack_from("<I", f["overarm9.bin"], off)[0]
+        struct.pack_into("<I", f["overarm9.bin"], off, bss + 0x10)
     h.mutant("arena-low/bss mismatch", "arena-low", arena_low_off)
 
     # --- name tables in overlay ---
@@ -480,16 +585,16 @@ def main() -> None:
     jp_blob = b"".join(struct.pack("<6H", *r) for r in jp_rows)
     jp_idx = overlay.find(jp_blob)
     h.mutant("jp name table byte flip", "jp species table bytes",
-             lambda f: flip(f, "overlay/overlay_0000.bin", jp_idx + 10))
+             lambda f: flip(f, OVERLAY_NAME, jp_idx + 10))
     preset_blob_off = None
     for off in range(len(overlay) - 32):
         if overlay[off:off + 4] == struct.pack(
                 "<2H", *vp.parse_name_header(
-                    h.repo / "src/preset_names.h", 8)[0][:2]):
+                    h.repo / "src" / GROUP.preset_header, 8)[0][:2]):
             preset_blob_off = off
             break
     h.mutant("preset name table byte flip", "preset table bytes",
-             lambda f: flip(f, "overlay/overlay_0000.bin",
+             lambda f: flip(f, OVERLAY_NAME,
                             preset_blob_off + 6))
 
     # --- symbols JSON / ELF binding ---
@@ -549,7 +654,8 @@ def main() -> None:
     # --- strict mode cannot degrade ---
     proc = subprocess.run(
         [sys.executable, str(h.repo / "tools/verify_patch.py"),
-         "--strict", "--xzp", str(h.tmp / "mutant.xzp"),
+         "--strict", "--game", CFG.game,
+         "--xzp", str(h.tmp / "mutant.xzp"),
          "--xzonn", str(h.xzonn)],
         capture_output=True, text=True)
     ok = proc.returncode != 0 and "strict mode inputs complete" in proc.stdout
@@ -560,14 +666,15 @@ def main() -> None:
     fake_repo = h.tmp / "repo"
     (fake_repo / "src").mkdir(parents=True)
     (fake_repo / "tools").mkdir()
-    for name in ("jp_species_names.h", "preset_names.h", "imports.c"):
+    for name in ("jp_species_names.h", "preset_names.h",
+                 "preset_names_DP.h", "preset_names_HGSS.h",
+                 "imports.c"):
         shutil.copyfile(h.repo / "src" / name, fake_repo / "src" / name)
     integrate_text = (h.repo / "tools/integrate.py").read_text()
     (fake_repo / "tools/integrate.py").write_text(
-        integrate_text.replace("String_CopyChars = 0x0202391C|1;",
-                               "String_CopyChars = 0x0202391C;"))
-    h.expect("integrate.py import even (build #5)", "integrate.py imports",
-             repo=fake_repo)
+        integrate_text.replace("symbols_extra_text", "symbols_REMOVED"))
+    h.expect("integrate.py symbols gate removed (build #5 class)",
+             "repository gates", repo=fake_repo)
     (fake_repo / "tools/integrate.py").write_text(integrate_text)
     imports_c = (h.repo / "src/imports.c").read_text()
     (fake_repo / "src/imports.c").write_text(
@@ -575,6 +682,19 @@ def main() -> None:
                           "void String_CopyChars"))
     h.expect("imports.c missing naked import (build #9)",
              "imports.c naked-defines", repo=fake_repo)
+    # Exactly, not at-least: an extra naked import must fail too.
+    (fake_repo / "src/imports.c").write_text(
+        imports_c + "\nIMPORT void Extra_Import(void) {}\n")
+    h.expect("imports.c extra naked import (exactly gate)",
+             "imports.c naked-defines", repo=fake_repo)
+    (fake_repo / "src/imports.c").write_text(imports_c)
+    # B1: variant define anchored before CFLAGS := (the original
+    # ASM_SRCS insertion) must fail the repository gate.
+    (fake_repo / "tools/integrate.py").write_text(
+        integrate_text.replace('"CFLAGS  := -g', '"ASM_SRCS:= -g', 1))
+    h.expect("integrate.py CFLAGS define before CFLAGS := (B1)",
+             "CFLAGS variant define", repo=fake_repo)
+    (fake_repo / "tools/integrate.py").write_text(integrate_text)
 
     run_tool_mutations(h)
 
@@ -594,18 +714,20 @@ def run_tool_mutations(h):
 
     def gen_stub(symbols, label):
         elf_path = h.tmp / "gen-overlay.elf"
-        text = bytearray(h.files["overlay/overlay_0000.bin"])
+        text = bytearray(h.files[OVERLAY_NAME])
         struct.pack_into(
             f"<{len(HOOK_ORDER) + 1}I", text, h.magic - OVERLAY_LO,
             vp.MAGIC, *[h.symbols["hooks"][n] for n in HOOK_ORDER])
         elf_path.write_bytes(make_elf(OVERLAY_LO, bytes(text), symbols))
         proc = subprocess.run(
             [sys.executable, str(h.repo / "tools/gen_stub_addrs.py"),
+             "--game", CFG.pinyin_game,
              "--overlay-elf", str(elf_path),
              "--out", str(h.tmp / "nd_addrs.h"),
              "--symbols-out", str(h.tmp / "gen-symbols.json"),
              "--symbols-ld",
-             str(h.xzonn / "asm/pinyin_keyboard/common/symbols_Pt.ld")],
+             str(h.xzonn / "asm/pinyin_keyboard/common"
+                 / CFG.symbols_ld)],
             capture_output=True, text=True)
         return proc
 
@@ -636,21 +758,25 @@ def run_tool_mutations(h):
     record("gen_stub_addrs rejects duplicate global",
            gen_stub(dup, "dup").returncode != 0)
 
-    # integrate.check_symbols_extra with an odd import / a clash.
+    # integrate.check_symbols_extra with an odd import.
     sys.path.insert(0, str(h.repo / "tools"))
     import integrate  # noqa: E402
-    original = integrate.SYMBOLS_Pt_EXTRA
+    original_fn = integrate.gc.symbols_extra_text
     try:
-        integrate.SYMBOLS_Pt_EXTRA = original.replace(
-            "String_CopyChars = 0x0202391C|1;",
-            "String_CopyChars = 0x0202391C;")
+        def even_symbols(cfg):
+            return original_fn(cfg).replace(
+                f"String_CopyChars = "
+                f"0x{cfg.module_imports['String_CopyChars']:08X}|1;",
+                f"String_CopyChars = "
+                f"0x{cfg.module_imports['String_CopyChars']:08X};")
+        integrate.gc.symbols_extra_text = even_symbols
         try:
-            integrate.check_symbols_extra(h.xzonn)
+            integrate.check_symbols_extra(h.xzonn, GROUP)
             record("integrate rejects even import (build #5)", False)
         except SystemExit:
             record("integrate rejects even import (build #5)", True)
     finally:
-        integrate.SYMBOLS_Pt_EXTRA = original
+        integrate.gc.symbols_extra_text = original_fn
 
     # Name generators: CharTable one-char-two-codes, duplicate
     # species index, conflicting preset translation.
@@ -676,7 +802,8 @@ def run_tool_mutations(h):
          str(bad_json), str(h.xzonn / "files/CharTable.txt"),
          str(h.tmp / "out.h")], capture_output=True, text=True)
     record("gen_jp_names rejects duplicate index", proc.returncode != 0)
-    opening = json.loads((h.xzonn / "texts/Pt/zh_Hans/opening_name.json")
+    opening = json.loads((h.xzonn / "texts" / GROUP.group
+                          / "zh_Hans/opening_name.json")
                          .read_text(encoding="utf-8"))
     opening.append({"original": opening[0]["original"],
                     "translation": opening[1]["translation"]})
@@ -684,6 +811,8 @@ def run_tool_mutations(h):
     bad_opening.write_text(json.dumps(opening, ensure_ascii=False))
     proc = subprocess.run(
         [sys.executable, str(h.repo / "tools/gen_preset_names.py"),
+         "--expected-count", str(GROUP.preset_pairs),
+         "--bank", str(GROUP.opening_bank),
          str(bad_opening), str(h.xzonn / "files/CharTable.txt"),
          str(h.tmp / "out.h")], capture_output=True, text=True)
     record("gen_preset_names rejects conflicting translation",
