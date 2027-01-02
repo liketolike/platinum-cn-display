@@ -38,9 +38,6 @@ FieldSystem_SaveTVSegment = 0x0206C638|1;
 TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8|1;
 JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4|1;
 SetStringTemplateArg = 0x0200B384|1;
-ND_ORIG_GET_ENTRY8 = 0x02073E60;
-ND_ORIG_SET_ENTRY8 = 0x02074568;
-ND_ORIG_TEMPLATE_ENTRY8 = 0x0200B3DC;
 """
 
 # Code appended to scripts/gen4_binaries.py. Writes the arm9-side
@@ -76,6 +73,33 @@ def install_name_display(group, game, main, table):
   print(f"[name-display] loader+stub size {len(loader)} / 0x12C")
   if len(loader) > 0x12C:
     raise ValueError("loader+stub exceeds the 0x12C zero area")
+  # Stub structure assertions: entry points, fallback offset table
+  # and state halfword must exist and decode inside the zero area,
+  # in selector order, so a stub layout change fails the build
+  # instead of shipping a broken fallback path.
+  for symbol in ("NameDisplay_StubGet", "NameDisplay_StubSet",
+                 "NameDisplay_StubRivalName", "NameDisplay_StubRivalSetter",
+                 "NameDisplay_StubPlayerSetter",
+                 "NameDisplay_StubPlayerTemplate",
+                 "NameDisplay_StubFallbackOffsets", "NameDisplay_StubState",
+                 "NameDisplay_StubFallbackBase", "NameDisplay_StubEnd",
+                 "Pinyin_LoadOnce"):
+    if symbol not in loader_symbols:
+      raise ValueError(f"loader symbol {symbol} missing")
+  table_addr = loader_symbols["NameDisplay_StubFallbackOffsets"] & ~1
+  state_addr = loader_symbols["NameDisplay_StubState"] & ~1
+  if state_addr != table_addr + 6:
+    raise ValueError("stub state halfword is not at fallback table + 6")
+  loader_base = 0x020F8834
+  table_off = table_addr - loader_base
+  offsets = loader[table_off:table_off + 6]
+  targets = [table_addr + b for b in offsets]
+  if any(not b & 1 for b in offsets) or \
+          any(not loader_base <= (t & ~1) < loader_base + len(loader)
+              for t in targets) or len(set(targets)) != 6:
+    raise ValueError(f"stub fallback offsets do not decode: {offsets.hex()}")
+  print("[name-display] stub fallback targets "
+        + " ".join(f"{t:#010x}" for t in targets))
 
   def write(offset, payload, what):
     print(f"[name-display] {what} at {ARM9_BASE + offset:#010x}: "
@@ -225,6 +249,16 @@ def main() -> None:
     overlay_src = xzonn / "asm/pinyin_keyboard/overlay/src"
     loader_src = xzonn / "asm/pinyin_keyboard/overlay_ldr/src"
 
+    # Refuse to integrate twice into the same clone: a second run
+    # would double-append symbols/code and fail later with confusing
+    # anchor errors. Fresh clones (CI) never trip this.
+    for marker in (overlay_src / "name_display.c", loader_src / "stub.S"):
+        if marker.exists():
+            raise SystemExit(
+                f"[integrate] {marker} already exists: this Xzonn clone "
+                "was already integrated; use a fresh clone instead of "
+                "re-running integrate.py")
+
     # 1. Copy module sources into the pinyin overlay / loader.
     for name in ("name_display.c", "record_hooks.c", "trainer_name.c",
                  "hooks.S", "jp_species_names.h", "preset_names.h"):
@@ -250,8 +284,11 @@ def main() -> None:
     # 3. JP function addresses for the overlay link.
     symbols = xzonn / "asm/pinyin_keyboard/common/symbols_Pt.ld"
     if "Name-display module imports" in symbols.read_text(encoding="utf-8"):
-        print("[integrate] symbols_Pt.ld already patched, skip")
-    elif not dry:
+        raise SystemExit(
+            "[integrate] symbols_Pt.ld already patched: this Xzonn clone "
+            "was already integrated; use a fresh clone instead of "
+            "re-running integrate.py")
+    if not dry:
         with symbols.open("a", encoding="utf-8") as fh:
             fh.write(SYMBOLS_Pt_EXTRA)
         print("[integrate] append symbols to symbols_Pt.ld")
@@ -277,18 +314,31 @@ def main() -> None:
         "    }\n",
         "/* Idempotent overlay-0 load, shared by the overlay-60 static-init\n"
         " * wrapper below and the name-display stub (stub.S). Returns\n"
-        " * nonzero when the overlay is loaded. Clears the cookie so the\n"
-        " * other path does not load it a second time. */\n"
+        " * nonzero when the overlay is loaded. Cookie states:\n"
+        " *   0x50494E59        not loaded, no failed attempt yet\n"
+        " *   1                 loading (stored before FS_LoadOverlay, so a\n"
+        " *                     concurrent stub/static-init caller cannot\n"
+        " *                     start a second load of overlay 0)\n"
+        " *   0                 loaded (the other path must not reload)\n"
+        " *   0x50494E59 + n    n failed attempts (failure restores the\n"
+        " *                     cookie to this state, so a later call may\n"
+        " *                     retry); at +3 the failure is latched and\n"
+        " *                     no further FS attempt is made, preventing\n"
+        " *                     a retry storm on every hooked call. */\n"
         "int Pinyin_LoadOnce() {\n"
         "    /* Keep this in .data so the tiny loader needs no extra ARM9 BSS section. */\n"
         "    static u32 loadCookie = 0x50494E59;\n"
-        "    if (loadCookie == 0x50494E59) {\n"
-        "        if (!FS_LoadOverlay(0, OVERLAY_ID)) {\n"
-        "            return 0;\n"
-        "        }\n"
-        "        loadCookie = 0;\n"
+        "    u32 cookie = loadCookie;\n"
+        "    if (cookie == 0) {\n"
+        "        return 1;\n"
         "    }\n"
-        "    return 1;\n"
+        "    if (cookie == 1 || cookie >= 0x50494E59 + 3) {\n"
+        "        return 0;\n"
+        "    }\n"
+        "    loadCookie = 1;\n"
+        "    cookie = FS_LoadOverlay(0, OVERLAY_ID) ? 0 : cookie + 1;\n"
+        "    loadCookie = cookie;\n"
+        "    return cookie == 0;\n"
         "}\n"
         "\n"
         "void LoadOverlay() {\n"
@@ -324,13 +374,38 @@ def main() -> None:
         "  install_keyboard(group, game, main, table)\n"
         "  install_name_display(group, game, main, table)\n",
         dry)
-    if "install_name_display" in binaries.read_text(encoding="utf-8") and \
-            "def install_name_display" in binaries.read_text(encoding="utf-8"):
-        print("[integrate] gen4_binaries.py already has install_name_display, skip append")
-    elif not dry:
+    if "def install_name_display" in binaries.read_text(encoding="utf-8"):
+        raise SystemExit(
+            "[integrate] gen4_binaries.py already has install_name_display: "
+            "this Xzonn clone was already integrated; use a fresh clone "
+            "instead of re-running integrate.py")
+    if not dry:
         with binaries.open("a", encoding="utf-8") as fh:
             fh.write(GEN4_BINARIES_EXTRA)
         print("[integrate] append install_name_display to gen4_binaries.py")
+
+    # 7. Embed the build commit in the patch metadata so a built
+    #    Patch-Pt.xzp can be traced to this repository's commit
+    #    (XZ_PATCH_VERSION is set by the workflow / Xzonn Makefile).
+    patch_text(
+        xzonn / "scripts/gen4_build.py",
+        "import argparse\nimport io\nimport zipfile\n",
+        "import argparse\nimport io\nimport json\nimport os\nimport zipfile\n",
+        dry)
+    patch_text(
+        xzonn / "scripts/gen4_build.py",
+        '  for name in ("md5.txt", "metadata.json", "README.md"):\n'
+        '    write_bytes(f"{output}/{name}", read_bytes(f"{original}/{name}"))\n',
+        '  for name in ("md5.txt", "metadata.json", "README.md"):\n'
+        '    data = read_bytes(f"{original}/{name}")\n'
+        '    if name == "metadata.json" and game == "Pt":\n'
+        '      metadata = json.loads(data.decode("utf-8"))\n'
+        '      metadata["nameDisplayCommit"] = os.environ.get(\n'
+        '          "XZ_PATCH_VERSION", "UNKNOWN")\n'
+        '      metadata["nameDisplayPatch"] = "platinum-cn-display"\n'
+        '      data = json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8")\n'
+        '    write_bytes(f"{output}/{name}", data)\n',
+        dry)
 
     print("[integrate] done" + (" (dry-run, nothing written)" if dry else ""))
 
