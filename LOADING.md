@@ -13,7 +13,8 @@
 2. [未验证] overlay 60 到底是哪个应用、何时加载,本阶段没查清
    (见下)。因此**不能假设模块在标题/继续画面前已加载**;
    继续流程里确有会在起名界面之前调用 Get/SetValue 的路径。
-3. 方案:入口跳板先到 arm9 内 stub(192 字节,clang 组装实测),
+3. 方案:入口跳板先到 arm9 内 stub(第三轮 200 字节,七选择子,
+   clang 组装实测),
    stub 查全魔数、未加载则加载 overlay 0、失败/重入则回退原函数;
    本模块**并入拼音 overlay 0**(不分配新编号),stub 与 loader
    合并构建并删掉白金下无用的 LazyMain。构建 #4 实测
@@ -217,7 +218,7 @@ stub 本体在 arm9 零区,与 loader 合并构建。
 
 | 版本 | 字节 |
 |---|---|
-| 当前版(调 Pinyin_LoadOnce,六选择子+回退) | **192** |
+| 当前版(调 Pinyin_LoadOnce,七选择子+回退,分发魔数复查) | **200** |
 | 构建 #4 实测 loader+stub 非零范围 | 284 / 300 |
 | 第二轮估算 loader+stub | 约 292~300 / 300,构建断言为准 |
 
@@ -236,11 +237,14 @@ NativeNameIn_Install(其 CaptureRetailTables 可能把已安装
 
 因此集成时把 overlay_ldr.c 拆开:
 
-- `Pinyin_LoadOnce()`:cookie 三态 + FS_LoadOverlay(0,0),
-  幂等,返回成功/已加载。cookie:魔数 0x50494E59=未加载,
-  1=加载中(FS 调用前置位,防 stub 与 overlay 60 sinit 并发
-  双重加载),0=已加载,魔数+n=已失败 n 次(失败恢复到该
-  状态可重试),魔数+3=失败锁存不再尝试(防重试风暴)。
+- `Pinyin_LoadOnce()`:cookie 状态机 + FS_LoadOverlay(0,0),
+  幂等,已加载返回 2(stub 直接存为 state),否则 0。cookie
+  第三轮改小整数(免字面池比较,loader clang 估算 -16):
+  2=未加载,1=加载中(FS 调用前置位,防 stub 与 overlay 60
+  sinit 并发双重加载),0=已加载,3/4=已失败次数(失败恢复
+  到该状态可重试),5=失败锁存不再尝试(防重试风暴,共三次
+  FS 尝试)。原 sinit 区间日版恰一个函数指针,循环改单次
+  调用。
   stub 与 overlay 60 包装都调它;包装在 LoadOnce 返回
   加载中/失败时仍遍历原 sinit(不依赖 overlay 0)。
 - overlay 60 包装:调 Pinyin_LoadOnce 后再遍历原 sinit。
@@ -248,7 +252,7 @@ NativeNameIn_Install(其 CaptureRetailTables 可能把已安装
 
 若 loader 实在不能拆,备选是 stub 直调 FS 版:构建时导出
 loadCookie 地址(ND_LOADER_COOKIE_ADDR),stub 加载成功后
-清 cookie。注意该备选没有 cookie 三态/失败封顶保护,
+清 cookie。注意该备选没有 cookie 状态机/失败封顶保护,
 仅作历史备选记录,当前构建不使用。
 
 ### 重入与并发
@@ -257,9 +261,9 @@ loadCookie 地址(ND_LOADER_COOKIE_ADDR),stub 加载成功后
 - stub 与 overlay 60 sinit 并发:先开始一方把 cookie 置 1,
   另一方 LoadOnce 返回 0 不再调 FS_LoadOverlay;stub 侧
   回退原函数且 state 复位 0,下次调用 cookie 已为 0 时
-  正常分发。失败一方把 cookie 恢复为魔数+n,重试上限
+  正常分发。失败一方把 cookie 恢复为失败计数状态,重试上限
   3 次后锁存,此后 hooked 调用只回退不再读卡带。
-- state 检查与置位之间被中断打断:靠 cookie 三态与
+- state 检查与置位之间被中断打断:靠 cookie 状态机与
   LoadOnce 幂等性收敛 [推测,未实机]。
 - [未验证] 若首次被钩调用发生在游戏自己加载另一个
   overlay 的 sinit 内部,嵌套 FS_LoadOverlay 是否安全
@@ -330,3 +334,16 @@ loadCookie 地址(ND_LOADER_COOKIE_ADDR),stub 加载成功后
 - 本项目:ADDRESSES.md(钩子地址、入口字节、零区结论)、
   DESIGN.md(模块体积与风险)、src/hooks.S(跳板与重放)、
   src/stub.S(本阶段新增)。
+
+## 第三轮补充(2027-01-02)
+
+- 首次加载预期点修正:主菜单继续画面渲染调
+  StringTemplate_SetPlayerName(pret RenderContinueOption),
+  即选择子 5 在主菜单就触发加载,早于继续后日志自动显示/
+  电视/名人堂;新档起名 setter 同理。日志在线事件解包
+  (0x0202BFF4)仍改走 stub 选择子 6 兜底,因为日志自动
+  显示本身早于地图载入与任何队伍读取。
+- stub 每次分发复查全魔数(state=2 不再盲信),失配回退
+  原版行为;state 改字节。软重置 OS_ResetSystem 全重载
+  arm9,cookie/state 同步复位;睡眠 RAM 保持。详见
+  AUDIT.md 第三轮加载节。

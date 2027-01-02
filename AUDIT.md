@@ -13,14 +13,17 @@ tools/verify_patch.py 输出提供,构建后需人工核对日志。
 - 369 游戏内交换预设昵称:保持日文原文(与现成版不同)。
 - 其余文本/字库/图片:与 Xzonn 现成版一致,未动。
 
-代码(overlay 0 内新增模块,约 8.1KB):
+代码(overlay 0 内新增模块,约 10-12KB:产物模块 text 2828 +
+日文名表 5952 + 预设名表 1536 + data/bss;clang 对象估算
+11.8KB):
 - name_display.c 主读/写钩子与记录转换辅助、record_hooks.c
   记录转换、trainer_name.c 预设名转换、hooks.S 魔数+钩子
   分发表+重放+序言、jp_species_names.h 日文名表、
   preset_names.h 预设名表、replay_gen.S 构建时生成的三处
   记录重放桩(段与字面池均 4 对齐)。
 - arena-low 随 overlay 体积自动上移(现有 install_keyboard
-  机制),堆可用空间减少约 8.1KB,未实机测堆峰值。
+  机制);构建 #5 划拨总量 0x76D0(30.4KB,拼音+本模块),
+  本模块增量约 11KB。堆峰值估算见第三轮加载节,未实机测。
 
 arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
 - 0x02073E58、0x02074560:8 字节跳板 -> 加载 stub 选择子 0/1。
@@ -29,14 +32,19 @@ arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
   主角 setter、主角对话;不直跳 overlay)。
 - 0x0202DD9C、0x0202BCC4、0x0202BD94:12 字节跳板 -> 记录
   序言(原 12 字节已校验;直跳 overlay,见残留风险)。
-- BL 调用点改写 6 处:0x0205256C、0x0204A734、0x02029568、
-  0x02029F92、0x0206CEF0、0x0202BFF4 -> 记录包装函数
+- BL 调用点改写 5 处:0x0205256C、0x0204A734、0x02029568、
+  0x02029F92、0x0206CEF0 -> 记录包装函数
   (原目标校验;直跳 overlay,同残留风险)。
+- BL 调用点 0x0202BFF4(冒险记录在线事件解包)-> 加载 stub
+  选择子 6(原目标校验;不直跳 overlay,见第三轮加载节)。
 - 0x020EF67C:TV 节目表指针 -> 显示包装函数(原值校验)。
 - 0x020F8834 零区:loader(拆 LoadOnce、删白金死代码)+ stub
-  (第二轮修复后 stub 192 字节,clang 组装实测;loader+stub
-  构建断言 <=0x12C,构建 #4 实测非零范围 284/300 字节)。
-  stub 全 32 位魔数比较,钩子分发表在 overlay 魔数之后;
+  (第三轮 stub 200 字节,clang 组装实测;loader+stub 构建
+  断言 <=0x12C,构建 #5 实测非零范围 296/300,第三轮
+  loader 瘦身 clang 估算 -16、stub +8,净估算约 288/300,
+  gcc 实际以构建断言为准)。
+  stub 每次分发全 32 位魔数复查,钩子分发表在 overlay
+  魔数之后;
   无 nd_addrs.h 时组装直接报错,占位地址不能出货。
 - overlay 表 0 号/60 号、arena-low:沿用 Xzonn 现有改写,
   数值随模块体积变化。
@@ -129,13 +137,106 @@ arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
 
 - 症状:现有存档打开黑屏;新档起名后人物冻结。首次实机验证。
 - 根因(产物字节实证):integrate.py 的 SYMBOLS_Pt_EXTRA 把 11 个
-  Thumb 游戏函数定义为 addr|1,绝对符号无 Thumb 标记,GNU ld 把
-  模块全部 17 处对外调用编码为 BLX-immediate,跳入 Thumb 游戏
-  代码时切 ARM 状态执行必然崩。拼音原代码 10 处对外调用全为
-  BL(偶地址符号),对照成立。加载/stub/overlay 表/arena 逐字节
-  核对无误,不是加载时机问题。
-- 修复:导入符号改偶地址(与 Xzonn 原符号一致);verify 新增
-  overlay BLX 扫描门(目标为 Thumb 导入即 FAIL,且要求 BL 调用
-  非零防空转)。新 verify 对构建 #5 产物恰好报 17 处 BLX。
+  Thumb 游戏函数定义为偶地址,GNU ld 按绝对符号奇偶决定
+  BL/BLX(奇=Thumb 编码 BL,偶=ARM 编码 BLX-immediate),模块
+  全部 17 处对外调用编码为 BLX,跳入 Thumb 游戏代码时切 ARM
+  状态执行必然崩。对照同产物内:拼音导入在 symbols_Pt.ld 中
+  定义为 addr|1,10 处调用全为 BL;偶地址的 FS_LoadOverlay
+  (ARM 代码)在 loader 中正确编码为 BLX。加载/stub/overlay
+  表/arena 逐字节核对无误,不是加载时机问题。
+- 修复方向更正(第三轮深查):初版修复误把方向写反(改偶地址
+  并声称与 Xzonn 一致,实际 Xzonn 是 addr|1),构建 #6 若按此
+  构建仍为 17 处 BLX、被 verify 的 BLX 门在 CI 拦下。现已改回
+  addr|1(integrate/verify/gen_stub_addrs 三处门同步翻转并写明
+  对照证据);verify 对构建 #5 产物恰好报 17 处 BLX。
 - 残留:修复后仍未实机;加载上下文、记录直跳等残留风险不变,
   按 TESTING.md 用存档副本验收。
+
+## 2027-01-02 第三轮深查:产物字节级全模块反汇编
+
+构建 #5 产物(6368374 字节,sha256 dcbb1c9e...)ndspy 解包 +
+capstone 递归下降反汇编本模块全部代码:模块 text
+0x02270730..0x0227123C 共 2828 字节、1214 条指令(1120 条
+2 字节 + 94 条 BL/BLX),入口为分发 6 + 序言 3 + 记录包装
+5 类 + TV 指针,内部 BL 77 处全为 Thumb overlay 内目标,
+对外调用 17 处全为上述 BLX(10 个导入,CharCode_Compare
+未被调用),bx 仅 8 处(重放 2 + 序言 3 + 记录重放 3,池字
+均为目标|1)。覆盖完整:未达字节仅 nop 对齐与魔数/分发表。
+逐函数核对:序言/尾声寄存器保存恢复、push+sub 栈 8 对齐
+(有调用的函数全满足)、参数传递、物种范围(1..495)、
+字面池(日文名表 0x022713B8、蛋/坏蛋名表尾、预设名表
+0x02272AF8、.data 缓存标记 0x02277568/6C 初值 -1、.bss
+缓存名/深度/备忘 0x02277654..88)均正确;无跳转表、无
+PC 写、无 ARMv6 指令、无 libc 调用。分发表顺序与 stub
+选择子 0..5、回退偏移表顺序三方一致;记录跳板→序言→
+包装→重放链、6 处调用点 BL、TV 指针目标全对。零区
+loader+stub 非零范围 296/300,cookie 三态/失败封顶
+(magic+2 比较、>=magic+3 锁存)、state、回退重放块逐字节
+正确。overlay 表 0 号 size=文件长 0x75B4、bss 0x114、
+sinit 单指针指向 overlay 首 ARM veneer(b -> ldr pc ->
+OverlayInit|1,偶地址非 bug);arena-low 0x02277690 =
+align16(ram+size+bss),verify 新增此门。overlay 16 末端
+恰为 overlay 0 起始,无重叠。文本 369/408/421 门全过。
+除 BLX 方向外未发现新的代码级问题。静态验证不等于实机
+可用,修复后仍需按 TESTING.md 用存档副本验收。
+
+## 2027-01-02 第三轮深查:残留清单+加载机制
+
+逐项结论(证据:pret/pokeplatinum 与 Xzonn 克隆纯文本阅读,
+未运行其代码;本仓库源码 clang 编译+状态机模拟):
+
+- 首次加载 FS 上下文:预期首次被钩调用在主菜单继续画面渲染
+  (pret RenderContinueOption 调 StringTemplate_SetPlayerName,
+  选择子 5)或新档起名(setter 选择子 3/4),主线程、无 FS
+  操作在飞;overlay 60 包装在原 Xzonn 设计中本就在另一
+  overlay 的 sinit 阶段嵌套 FS_LoadOverlay。pret IRQ/VBlank
+  任务(图形动画)不调被钩函数,中断上下文首次加载不预期,
+  state=1 重入回退兜底。FS 异步加载在飞时重试的理论窗口
+  由 cookie 三次封顶压缩。未实机。
+- 记录类直跳:发现一处可达性证明不成立——冒险记录在线
+  事件解包(0x0202BFF4)在继续时日志自动显示
+  (FieldTask_LoadSavedGameMap 在载入地图前开日志)即可达,
+  早于任何队伍/盒子读取。已修复:该 BL 改指 stub 选择子 6,
+  分发表加第 7 项,回退为原函数尾跳(签名一致、r3 未用)。
+  其余 9 处(3 入口跳板+5 BL+TV 指针)靠主菜单继续渲染已
+  加载模块+游戏内队伍读取证明;零区放不下全部回退
+  (TV/名人堂等每处约 14 字节起,名人堂 r3 活参数更贵),
+  加载失败锁存时仍可能崩——残留,正常游玩不预期。
+- stub state=2 不复查魔数:已修复,魔数检查移到分发路径,
+  每次分发全 32 位复查,失配复位 state 并回退原版行为;
+  state 改字节(表+7),回退表 7 项。LoadOnce 改返回 2
+  (stub 直接存为 state),cookie 改小整数 2/1/0/3/4/5
+  (原魔数 cookie 需字面池比较),原 sinit 单指针循环改
+  单次调用(日版区间恰一个函数指针),loader clang 估算
+  -16 字节抵消 stub +8。状态机模拟 8 场景全过。
+- 主角对话 scratch 偏移 0xC:日版入口字节反汇编即
+  ldr r0,[r5,#0xc]/ldr r2,[r5,#0xc](ADDRESSES.md),pret
+  结构体 templateBuf 同在 +0xC,双证据;另加 scratch 空
+  指针守卫。
+- 电视 TryGet 不清 dst:逐调用者分析(2 处直写存档结构
+  残留旧真昵称、1 处清零结构、2 处未初始化栈结构为原版
+  bug);该路径只在有真昵称时拷存档昵称原文,读钩子原样
+  返回,永不引入中文编码物种名,残留字段 hasNickname=0
+  时为死字段。不加钩子(日版地址未核实/需 5 处直跳),
+  注释已写入 record_hooks.c。
+- arena 堆峰值估算:划拨总量 30.4KB,本模块增量约 11KB;
+  pret 堆 SYSTEM 0xD200+SAVE 0x20E00+APPLICATION
+  0x10D800=0x13BC00,自原 arena-low 0x0226FFC0 起至
+  约 0x023ABBC0,距主内存 arena 顶(约 0x023E0000,假设)
+  原版余量约 214KB,划拨后约 184KB,增量占比小;固定地址
+  overlay 均结束于原 arena-low 之下(US 版最高对象
+  0x0226CE54),不会覆盖划拨区。峰值未实机测。
+- 拼音 Install 共存/提前加载:Install 写 arm9 静态槽位
+  0x020F2440/44、读 arm9 表 0x02100048,NativePinyin_Init
+  无 FS/堆分配,提前到主菜单触发安全;双重加载防护
+  (cookie)仍是拼音表捕获正确性的承重墙。overlay 60 按
+  US lsf 顺序为 http overlay,日版编号未核实,不依赖。
+- 软重置/睡眠:软重置走 OS_ResetSystem 全重载 arm9,
+  cookie/state 同步复位,overlay 区旧魔数因 state=0 仍走
+  LoadOnce+魔数复核;睡眠 RAM 保持、无卸载。模拟器存档
+  状态(state)一致性不在保证内。
+- 本地验证:全部 C/汇编 clang ARMv5TE -Wall -Wextra
+  -Werror 零警告(stub 200 字节,DIRECT_FS 变体亦组装
+  通过);integrate/verify/gen_stub_addrs/mutation harness
+  同步 7 选择子;py_compile 通过。未推送、未实机,不声称
+  实机可用。

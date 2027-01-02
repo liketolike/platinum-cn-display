@@ -214,8 +214,9 @@ ARMv5TE Thumb 目标文件级编译通过。
 - 加载时机:overlay 60 身份/时机未查清,不能假设标题前已加载;
   已设计 arm9 stub(第二轮修复后 192 字节,clang 组装实测)查
   全魔数+幂等加载+失败回退原函数,模块并入拼音 overlay 0,
-  loader 拆 Pinyin_LoadOnce 并删白金死代码。loader cookie 三态
-  (魔数未加载/1 加载中/0 已加载)+失败计数上限(魔数+3 锁存),
+  loader 拆 Pinyin_LoadOnce 并删白金死代码。loader cookie
+  状态机(第三轮小整数 2 未加载/1 加载中/0 已加载/3、4
+  失败/5 锁存),
   防 stub 与 overlay 60 sinit 并发双重加载与失败重试风暴。
   构建 #4 实测 loader+stub 非零范围 284/300;第二轮 stub 净
   -4 字节,loader cookie 逻辑增量以构建断言 <=0x12C 为准。
