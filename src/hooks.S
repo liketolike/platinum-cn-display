@@ -53,6 +53,7 @@
 
     .syntax unified
     .thumb
+#include "nd_game.h"
 
 @ --- Module magic word + hook dispatch table: stub.S checks the
 @ magic on every dispatch, then dispatches through this table
@@ -72,7 +73,9 @@ NameDisplay_Magic:
     .word NameDisplay_SetRivalName + 1
     .word NameDisplay_SetPlayerNameFromString + 1
     .word NameDisplay_SetPlayerNameTemplate + 1
+#if ND_HAS_JOURNAL
     .word NameDisplay_JournalGetOnlineEventTrade + 1
+#endif
 
 @ --- Main-hook replay wrappers (called from C hooks as *_Orig) ---
     .section .text.name_display_replay, "ax", %progbits
@@ -80,28 +83,42 @@ NameDisplay_Magic:
     .global BoxPokemon_GetValue_Orig
     .thumb_func
 BoxPokemon_GetValue_Orig:
+#if defined(ND_VARIANT_DP)
+    push {r4, r5, r6, r7, lr}
+    sub sp, #0xc
+    str r0, [sp]
+    str r1, [sp, #4]
+#else
     push {r4, r5, r6, r7, lr}
     sub sp, #0xc
     str r1, [sp, #4]
     adds r1, r0, #0
+#endif
     ldr r3, .Lget_orig
     bx r3
     .align 2
 .Lget_orig:
-    .word 0x02073E58 + 8 + 1
+    .word ND_GET_ENTRY + 8 + 1
 
     .global BoxPokemon_SetValue_Orig
     .thumb_func
 BoxPokemon_SetValue_Orig:
+#if defined(ND_VARIANT_DP)
+    push {r4, r5, r6, r7, lr}
+    sub sp, #0x4c
+    str r0, [sp]
+    str r1, [sp, #4]
+#else
     push {r3, r4, r5, r6, r7, lr}
     sub sp, #0x50
     str r1, [sp, #4]
     adds r1, r0, #0
+#endif
     ldr r3, .Lset_orig
     bx r3
     .align 2
 .Lset_orig:
-    .word 0x02074560 + 8 + 1
+    .word ND_SET_ENTRY + 8 + 1
 
 @ --- Record entry-trampoline prologues (pop r3/lr saved by the
 @ 12-byte trampoline, then branch to the C wrapper) ---
@@ -131,5 +148,7 @@ BoxPokemon_SetValue_Orig:
     .word \wrapper + 1
     .endm
     ND_PROLOGUE NameDisplay_HallGetPrologue, NameDisplay_HallOfFameGetEntry
+#if ND_HAS_JOURNAL
     ND_PROLOGUE NameDisplay_JournalTradePrologue, NameDisplay_JournalCreateTrade
     ND_PROLOGUE NameDisplay_JournalGTSPrologue, NameDisplay_JournalCreateGTS
+#endif

@@ -23,6 +23,7 @@
  * import is STT_FUNC at its exact addr|1 value.
  */
 #include <nds/ndstypes.h>
+#include "nd_game.h"
 
 #define IMPORT __attribute__((naked, used))
 
@@ -34,14 +35,20 @@ IMPORT void String_ToChars(const String *str, u16 *dest, u32 maxLen) {}
 IMPORT int CharCode_Compare(const u16 *a, const u16 *b) {}
 IMPORT void HallOfFame_AddEntry_Orig(void *hallOfFame, const void *party,
                                      const void *date) {}
+#if ND_HAS_FRONTIER
 IMPORT void CopyPokemonToFrontierMon_Orig(void *frontierMon, void *mon) {}
+#endif
 IMPORT void PhotoPokemon_SetDataFromMon_Orig(void *photoMon, void *mon,
                                               u8 xPos, u8 yPos, s8 priority) {}
+#if ND_HAS_TV
 IMPORT void FieldSystem_SaveTVSegment(void *fieldSystem, int programType,
                                       int segmentId, void *segment) {}
 IMPORT int TVSegment_LoadMessage_RateThatNameChange_Orig(
     void *fieldSystem, void *template_, void *episode) {}
+#endif
+#if ND_HAS_JOURNAL
 IMPORT void JournalEntry_GetOnlineEventTrade_Orig(u8 *onlineEvent,
                                                   void *dest) {}
+#endif
 IMPORT void SetStringTemplateArg(void *template_, int idx, String *str,
                                  int flag) {}

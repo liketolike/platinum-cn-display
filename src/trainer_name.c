@@ -48,7 +48,14 @@
 
 #include <stddef.h>
 #include <nds/ndstypes.h>
+#include "nd_game.h"
+#if defined(ND_VARIANT_DP)
+#include "preset_names_DP.h"
+#elif defined(ND_VARIANT_HGSS)
+#include "preset_names_HGSS.h"
+#else
 #include "preset_names.h"
+#endif
 
 typedef struct String String;
 
@@ -59,7 +66,7 @@ extern void SetStringTemplateArg(void *template, int idx, String *str, int flag)
 enum {
     CHAR_EOS = 0xFFFF,
     TRAINER_NAME_LEN = 8, /* 7 chars + EOS */
-    RIVAL_NAME_OFFSET = 0x724, /* MiscSaveBlock.rivalName */
+    RIVAL_NAME_OFFSET = ND_RIVAL_OFFSET, /* MiscSaveBlock.rivalName */
 };
 
 /* side 0 = Japanese (stored), side 1 = Chinese (displayed). */

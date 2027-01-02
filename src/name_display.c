@@ -48,19 +48,22 @@
 #include <stddef.h>
 #include <nds/ndstypes.h>
 #include "jp_species_names.h"
+#include "nd_game.h"
 
-/* ---- PokemonDataParam values (pret/pokeplatinum generated list) ---- */
+/* ---- PokemonDataParam values (pret/pokeplatinum generated list;
+ * Diamond/Pearl shift the nickname parameters down by one and
+ * HeartGold/SoulSilver raise the ceiling to 187 - see nd_game.h) ---- */
 enum {
     MON_DATA_SPECIES = 5,
     MON_DATA_LANGUAGE = 12,
     LANGUAGE_JAPANESE = 1,
     MON_DATA_IS_EGG = 76,
     MON_DATA_HAS_NICKNAME = 77,
-    MON_DATA_NICKNAME = 117,
-    MON_DATA_NICKNAME_AND_FLAG = 118,
-    MON_DATA_NICKNAME_STRING = 119,
-    MON_DATA_NICKNAME_STRING_AND_FLAG = 120,
-    MON_DATA_SPECIES_NAME = 179,
+    MON_DATA_NICKNAME = ND_MON_NICKNAME,
+    MON_DATA_NICKNAME_AND_FLAG = ND_MON_NICKNAME_AND_FLAG,
+    MON_DATA_NICKNAME_STRING = ND_MON_NICKNAME_STRING,
+    MON_DATA_NICKNAME_STRING_AND_FLAG = ND_MON_NICKNAME_STRING_AND_FLAG,
+    MON_DATA_SPECIES_NAME = ND_MON_SPECIES_NAME,
 };
 
 enum {

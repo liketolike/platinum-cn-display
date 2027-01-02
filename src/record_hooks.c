@@ -23,6 +23,7 @@
  */
 #include <stddef.h>
 #include <nds/ndstypes.h>
+#include "nd_game.h"
 
 typedef struct String String;
 extern void String_CopyChars(String *dest, const u16 *src);
@@ -37,15 +38,21 @@ void NameDisplay_ConvertForDisplayNoSpecies(const u16 *stored, u16 *out, int out
 extern void HallOfFame_AddEntry_Orig(void *hallOfFame, const void *party, const void *date);
 extern void HallOfFame_GetEntryPokemonData_Orig(const void *hallOfFame, int entryIndex,
                                                 int pokemonIndex, void *pcMon);
+#if ND_HAS_FRONTIER
 extern void CopyPokemonToFrontierMon_Orig(void *frontierMon, void *mon);
+#endif
 extern void PhotoPokemon_SetDataFromMon_Orig(void *photoMon, void *mon, u8 xPos, u8 yPos, s8 priority);
+#if ND_HAS_TV
 extern void FieldSystem_SaveTVSegment(void *fieldSystem, int programType, int segmentId, void *segment);
 extern int TVSegment_LoadMessage_RateThatNameChange_Orig(void *fieldSystem, void *template_, void *episode);
+#endif
+#if ND_HAS_JOURNAL
 extern void *JournalEntry_CreateEventGotPokemonFromTrade_Orig(u16 *otName, u8 otGender,
                                                                u16 *pokemonName, u8 pokemonGender, int heapID);
 extern void *JournalEntry_CreateEventGotPokemonGTS_Orig(u16 *otName, u8 otGender,
                                                          u16 *pokemonName, u8 pokemonGender, int heapID);
 extern void JournalEntry_GetOnlineEventTrade_Orig(u8 *onlineEvent, void *dest);
+#endif
 
 static u16 Rd16(const u8 *p, int off) { return *(const u16 *)(p + off); }
 static u32 Rd32(const u8 *p, int off) { return *(const u32 *)(p + off); }
@@ -97,6 +104,7 @@ void NameDisplay_HallOfFameGetEntry(const void *hallOfFame, int entryIndex,
     }
 }
 
+#if ND_HAS_FRONTIER
 /* ---- 2. Battle Tower Wi-Fi team ---- */
 /* FrontierPokemon 0x38: species/form +0 (low 11 bits species),
  * nickname +0x22 (u16[11]). Display side restores to a Pokemon and
@@ -115,6 +123,8 @@ void NameDisplay_CopyToFrontierMon(void *frontierMon, void *mon)
         ((u16 *)(fm + 0x22))[j] = buf[j];
 }
 
+#endif /* ND_HAS_FRONTIER */
+
 /* ---- 3. Dress-up photo album ---- */
 /* PhotoPokemon 0x38: species +0x08, nickname +0x0A (u16[11]). */
 void NameDisplay_PhotoSetData(void *photoMon, void *mon, u8 xPos, u8 yPos, s8 priority)
@@ -131,6 +141,7 @@ void NameDisplay_PhotoSetData(void *photoMon, void *mon, u8 xPos, u8 yPos, s8 pr
         ((u16 *)(pm + 0x0A))[j] = buf[j];
 }
 
+#if ND_HAS_TV
 /* ---- 4. TV "Rate That Name Change" ---- */
 /* Known residual (no hook added, analysed 2027-01-02 third
  * round): the other TV segments store species + hasNickname and
@@ -229,6 +240,9 @@ int NameDisplay_TVLoadMessage(void *fieldSystem, void *template_, void *episode)
     return ret;
 }
 
+#endif /* ND_HAS_TV */
+
+#if ND_HAS_JOURNAL
 /* ---- 5. Journal online events (no species stored; reverse lookup) ---- */
 /* FriendTrade (event type 9) has no creation function in the
  * pret/pokeplatinum source: the type only appears in the save/get/
@@ -285,3 +299,4 @@ void NameDisplay_JournalGetOnlineEventTrade(u8 *onlineEvent, void *dest)
     for (j = 0; j < 12; j++)
         ((u16 *)(d + 0x22))[j] = buf[j];
 }
+#endif /* ND_HAS_JOURNAL */
