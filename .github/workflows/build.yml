@@ -9,6 +9,9 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   # Xzonn/PokemonChineseTranslationRevise pinned commit (2026-12-31).
   XZONN_COMMIT: 54a3ab66bd9cf328b873e0d4b73a0739bc7ab64f
@@ -95,18 +98,25 @@ jobs:
           python3 repo/tools/gen_stub_addrs.py \
             --overlay-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_0000.elf \
             --out xzonn/asm/pinyin_keyboard/overlay_ldr/src/nd_addrs.h \
-            --symbols-out /tmp/nd_symbols.json
+            --symbols-out /tmp/nd_symbols.json \
+            --symbols-ld xzonn/asm/pinyin_keyboard/common/symbols_Pt.ld
       - name: Build Platinum patch
         working-directory: xzonn
         run: make Pt
-      - name: Verify patch (static checks)
+      - name: Verify patch (static checks, strict)
         run: |
-          python3 repo/tools/verify_patch.py \
+          python3 repo/tools/verify_patch.py --strict \
             --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn \
             --symbols /tmp/nd_symbols.json \
-            --loader-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_ldr.elf
+            --loader-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_ldr.elf \
+            --overlay-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_0000.elf \
+            --repo repo --expect-commit "${{ github.sha }}"
           ls -l xzonn/out/Patch-Pt.xzp
           sha256sum xzonn/out/Patch-Pt.xzp
+      - name: Mutation self-test (every gate must catch its mutant)
+        run: |
+          python3 repo/tools/test_verify_mutations.py \
+            --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn --repo repo
       - name: Upload patch artifact
         uses: actions/upload-artifact@v4
         with:
