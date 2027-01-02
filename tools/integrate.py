@@ -37,17 +37,17 @@ REPLAY_ENTRIES = {
 SYMBOLS_Pt_EXTRA = """
 /* Name-display module imports (JP Platinum, see ADDRESSES.md and
    RECORD_ADDRESSES.md in the name-display repository).
-   CRITICAL: these Thumb functions must be defined as addr|1,
-   exactly like Xzonn's own imports above. GNU ld decides BL vs
-   BLX from the absolute symbol's parity: addr|1 = Thumb (calls
-   encode as BL), even = ARM (calls encode as BLX-immediate,
-   switching the CPU to ARM state inside Thumb game code).
-   Build #5 defined them at even addresses: all 17 module calls
-   encoded as BLX, black-screening on continue and freezing
-   after naming. In the same artifact Xzonn's addr|1 imports
-   encode as BL (10 call sites) and the even FS_LoadOverlay
-   (ARM code) correctly encodes as BLX in the loader - that
-   contrast is the evidence; do not invert it again. */
+   CRITICAL: addr|1 here AND naked STT_FUNC definitions in
+   src/imports.c, exactly like Xzonn's own imports above.
+   Build #5 (even + plain extern) and build #9 (addr|1 + plain
+   extern) BOTH encoded all 17 module calls as BLX-immediate,
+   switching the CPU to ARM state inside Thumb game code
+   (black screen on continue, freeze after naming): parity
+   alone does not decide BL vs BLX. A plain extern is NOTYPE,
+   the absolute assignment stays NOTYPE, and GNU ld --use-blx
+   treats NOTYPE as ARM; Xzonn's naked-defined STT_FUNC
+   imports in the same link encode as BL. Do not drop either
+   half (addr|1 or imports.c) - verify_patch.py asserts both. */
 MessageLoader_GetSpeciesName = 0x0200B1B4|1;
 String_CopyChars = 0x0202391C|1;
 String_ToChars = 0x020239E4|1;
@@ -367,7 +367,8 @@ def main() -> None:
 
     # 1. Copy module sources into the pinyin overlay / loader.
     for name in ("name_display.c", "record_hooks.c", "trainer_name.c",
-                 "hooks.S", "jp_species_names.h", "preset_names.h"):
+                 "imports.c", "hooks.S", "jp_species_names.h",
+                 "preset_names.h"):
         copy_verified(repo / "src" / name, overlay_src / name, dry)
     copy_verified(repo / "src/stub.S", loader_src / "stub.S", dry)
     gen_replay(xzonn, overlay_src / "replay_gen.S", dry)
@@ -378,7 +379,7 @@ def main() -> None:
         "ASM_SRCS:= $(PINYIN_SOURCE_DIR)/embedded_resources.S $(PINYIN_SOURCE_DIR)/misc.S\n",
         "ASM_SRCS:= $(PINYIN_SOURCE_DIR)/embedded_resources.S $(PINYIN_SOURCE_DIR)/misc.S\n"
         "ifeq ($(GAME),Pt)\n"
-        "C_SRCS  += src/name_display.c src/record_hooks.c src/trainer_name.c\n"
+        "C_SRCS  += src/name_display.c src/record_hooks.c src/trainer_name.c src/imports.c\n"
         "ASM_SRCS+= src/hooks.S src/replay_gen.S\n"
         "endif\n",
         dry)

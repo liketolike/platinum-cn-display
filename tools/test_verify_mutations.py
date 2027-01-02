@@ -137,7 +137,7 @@ class Harness:
             [(n, a, 2, 1) for n, a in
              {**hooks, **prologues, **wrappers}.items()]
             + [("NameDisplay_Magic", self.magic, 0, 1)]
-            + [(n, a, 0, 0xFFF1) for n, a in vp.MODULE_IMPORT_DEFS.items()])
+            + [(n, a, 2, 0xFFF1) for n, a in vp.MODULE_IMPORT_DEFS.items()])
         self.write_elfs()
         zero = arm9[LOADER_LO - ARM9_BASE: LOADER_LO - ARM9_BASE + 0x12C]
         self.zero = zero
@@ -300,8 +300,25 @@ def main() -> None:
              duplicate="arm9.bin")
     h.mutant("golden manifest byte flip", "golden file manifest",
              lambda f: flip(f, "data/graphic/box.narc", 100))
-    h.mutant("other text bank byte flip", "golden file manifest",
+    h.mutant("other text bank byte flip", "pl_msg per-bank",
              lambda f: flip(f, "data/msgdata/pl_msg.narc", 5000))
+    # Bank 4 version field (commit SHA) may change freely; the
+    # rest of bank 4 may not.
+    pl_msg = h.files["data/msgdata/pl_msg.narc"]
+    bank4_off = pl_msg.find(vp.narc_files(pl_msg)[vp.PL_MSG_VERSION_BANK])
+    assert bank4_off >= 0
+    h.mutant("bank 4 outside version field flip", "pl_msg per-bank",
+             lambda f: flip(f, "data/msgdata/pl_msg.narc",
+                            bank4_off + 100))
+    ver_files = {n: bytearray(d) for n, d in h.files.items()}
+    flip(ver_files, "data/msgdata/pl_msg.narc",
+         bank4_off + vp.PL_MSG_VERSION_FIELD[0])
+    _rc, ver_fails, _out = h.run_verify(
+        files={n: bytes(d) for n, d in ver_files.items()})
+    ver_ok = not any("pl_msg" in n for n in ver_fails)
+    h.results.append(("bank 4 version field flip allowed", ver_ok))
+    print(f"[mutation] {'CAUGHT' if ver_ok else 'MISSED'} "
+          "bank 4 version field flip allowed")
     def bad_commit(f):
         meta = json.loads(bytes(f["metadata.json"]))
         meta["nameDisplayCommit"] = "0" * 40
@@ -498,6 +515,16 @@ def main() -> None:
                    for n, a, t, s in h.overlay_symbols]
     h.write_elfs(even_import)
     h.expect("overlay ELF import even (build #5)", "exact addr|1")
+    # NOTYPE import at addr|1 is the build #9 shape (plain extern):
+    # parity correct, type wrong, ld still encodes BLX.
+    notype_import = [(n, a, 0 if n == "String_CopyChars" else t, sh)
+                     for n, a, t, sh in h.overlay_symbols]
+    h.write_elfs(notype_import)
+    h.expect("overlay ELF import NOTYPE (build #9)", "STT_FUNC exact")
+    missing_import = [x for x in h.overlay_symbols
+                      if x[0] != "String_CopyChars"]
+    h.write_elfs(missing_import)
+    h.expect("overlay ELF import missing", "STT_FUNC exact")
     h.write_elfs()
     h.write_loader_elf(type_override={"NameDisplay_StubGet": 0})
     h.expect("loader ELF stub not STT_FUNC", "loader ELF symbol")
@@ -533,7 +560,7 @@ def main() -> None:
     fake_repo = h.tmp / "repo"
     (fake_repo / "src").mkdir(parents=True)
     (fake_repo / "tools").mkdir()
-    for name in ("jp_species_names.h", "preset_names.h"):
+    for name in ("jp_species_names.h", "preset_names.h", "imports.c"):
         shutil.copyfile(h.repo / "src" / name, fake_repo / "src" / name)
     integrate_text = (h.repo / "tools/integrate.py").read_text()
     (fake_repo / "tools/integrate.py").write_text(
@@ -541,6 +568,13 @@ def main() -> None:
                                "String_CopyChars = 0x0202391C;"))
     h.expect("integrate.py import even (build #5)", "integrate.py imports",
              repo=fake_repo)
+    (fake_repo / "tools/integrate.py").write_text(integrate_text)
+    imports_c = (h.repo / "src/imports.c").read_text()
+    (fake_repo / "src/imports.c").write_text(
+        imports_c.replace("IMPORT void String_CopyChars",
+                          "void String_CopyChars"))
+    h.expect("imports.c missing naked import (build #9)",
+             "imports.c naked-defines", repo=fake_repo)
 
     run_tool_mutations(h)
 
