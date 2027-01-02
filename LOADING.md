@@ -1,6 +1,6 @@
 # 加载时机与 stub 设计(第三阶段子任务 A)
 
-状态:**研究与原型,未实机验证,不可用。** 下文逐项标注
+状态:**已集成构建,两轮静态审计修复已合并,未实机验证。** 下文逐项标注
 [查证] / [推测] / [未验证]。stub 代码见 `src/stub.S`
 (clang ARMv5TE Thumb 目标文件级组装通过,未链接、未运行)。
 
@@ -13,11 +13,12 @@
 2. [未验证] overlay 60 到底是哪个应用、何时加载,本阶段没查清
    (见下)。因此**不能假设模块在标题/继续画面前已加载**;
    继续流程里确有会在起名界面之前调用 Get/SetValue 的路径。
-3. 推荐方案:入口跳板先到 arm9 内 stub(152 字节,实测组装大小),
-   stub 查魔数、未加载则加载 overlay 0、失败/重入则回退原函数;
+3. 方案:入口跳板先到 arm9 内 stub(192 字节,clang 组装实测),
+   stub 查全魔数、未加载则加载 overlay 0、失败/重入则回退原函数;
    本模块**并入拼音 overlay 0**(不分配新编号),stub 与 loader
-   合并构建并删掉白金下无用的 LazyMain,总大小估算 222~262 字节,
-   能放进 300 字节零区;构建时必须加大小断言实测。
+   合并构建并删掉白金下无用的 LazyMain。构建 #4 实测
+   loader+stub 非零范围 284/300 字节;第二轮估算约 292~300,
+   构建时大小断言 <=0x12C 为准。
 
 ## 1. Xzonn 拼音 overlay 的加载方式 [查证]
 
@@ -91,10 +92,14 @@ overlay 0 时运行它 → `NativeNameIn_Install()` 替换起名界面
   空/占位条目(Xzonn 成品长期可用支持这一点),但本阶段
   没有核查 overarm9.bin 第 0 项原始值 [未验证]。
 
-### loader 实际大小与零区剩余 [推测/未验证]
+### loader 实际大小与零区剩余 [构建 #4 实测 + 估算]
 
-本机无 devkitARM,且未构建 Xzonn 代码,loader 大小只能按
-源码逐函数估算(Thumb -Os,含字面池与段对齐):
+构建 #4 产物零区非零范围 284 字节(loader 代码约 80 +
+stub 196 + sinit 指针 4 + cookie 4)。第二轮 stub 192 字节,
+loader cookie 三态逻辑增量在 clang 估算下约 +12~20 字节
+(gcc 实际值以构建日志断言为准),合计估算约 292~300/300,
+余量很小;若构建断言超限需再瘦身,不要放宽上限。
+早期逐函数估算表保留如下供对照:
 
 | 部分 | 估算字节 |
 |---|---|
@@ -104,11 +109,7 @@ overlay 0 时运行它 → `NativeNameIn_Install()` 替换起名界面
 | loadCookie(.data)与对齐填充 | 4~12 |
 | **合计** | **约 110~150** |
 
-零区 300 字节,剩余约 **150~190 字节**。stub 实测 152 字节
-(见第 4 节),与未改 loader 直接相加为 262~302 字节,
-**可能超限,不能确认放得下**。删掉白金死代码 LazyMain 后
-loader 估算 70~110 字节,合计 222~262 字节,有余量。
-构建集成时必须以实际 `pt_overlay_ldr.bin` 大小断言
+构建集成时以实际 `pt_overlay_ldr.bin` 大小断言
 `loader + stub <= 0x12C`,不能靠估算。
 
 ## 2. 游戏启动时序与早期调用 [查证/推测]
@@ -191,16 +192,22 @@ stub 本体在 arm9 零区,与 loader 合并构建。
 1. 保存 r0~r2 参数、选择子、r4、lr(共 24 字节,保持
    sp 8 字节对齐);r3 已被跳板占用,两原函数都不以 r3
    传参(ADDRESSES.md 已确认)。
-2. state 字(在 stub 镜像内,初值 0):2=已加载,直接分发;
-   1=加载中(重入,如中断/任务在加载期间调用),回退原函数;
-   0=未加载,继续。
+2. state 半字(在 stub 镜像内回退偏移表后,初值 0):2=已
+   加载,直接分发;1=加载中(重入,如中断/任务在加载期间
+   调用),回退原函数;0=未加载,继续。
 3. 调 `Pinyin_LoadOnce()`(见下),返回非零且模块首字魔数
-   匹配 → state=2,尾跳 C 钩子;否则 state 复位 0
-   (下次调用重试,不锁死),回退原函数。
-4. 回退路径:恢复参数与 lr,重放被跳板覆盖的 8 字节入口
-   指令,尾跳原函数 entry+8——与 hooks.S 的 *_Orig 包装
-   同理,原函数尾声直接返回原调用者。即加载失败时退化为
-   原版行为(显示日文名),不崩。
+   全 32 位匹配 → state=2,尾跳 C 钩子;否则 state 复位 0
+   (下次调用重试),回退原函数。FS 重试次数由 loader cookie
+   封顶(见下),stub 本身不锁存失败。
+4. 回退路径:恢复参数与 lr,重放被跳板覆盖的入口指令,
+   以 ldr/bx 尾跳原函数 entry+8(不用 BL/BLX:重放 push 已
+   保存原 lr,尾声 pop pc 是唯一返回路径;旧版链接符号为
+   偶地址时实际编码为 BLX,会切 ARM 状态进 Thumb 代码)。
+   加载失败时退化为原版行为(显示日文名),不崩。预设名
+   setter 回退则按原版存储,中文预设名会被原样存入(与
+   现成汉化版相同);记录类钩子直跳 overlay,不经此回退,
+   依赖模块已由主钩子加载,加载本身失败时该路径不安全
+   (残留风险,见 AUDIT.md)。
 5. 分发/回退统一出口:目标地址写入选择子栈槽,先用
    `ldr+mov` 恢复 lr(Thumb-1 的 pop 不能恢复 lr),
    再 pop 参数与 r4、跳过 lr 槽、`bx` 目标。r4 全程保存,
@@ -210,8 +217,9 @@ stub 本体在 arm9 零区,与 loader 合并构建。
 
 | 版本 | 字节 |
 |---|---|
-| 推荐版(调 Pinyin_LoadOnce) | **152** |
-| 直调 FS 版(ND_STUB_DIRECT_FS) | 168 |
+| 当前版(调 Pinyin_LoadOnce,六选择子+回退) | **192** |
+| 构建 #4 实测 loader+stub 非零范围 | 284 / 300 |
+| 第二轮估算 loader+stub | 约 292~300 / 300,构建断言为准 |
 
 ### Pinyin_LoadOnce:必须拆 loader [建议]
 
@@ -228,23 +236,31 @@ NativeNameIn_Install(其 CaptureRetailTables 可能把已安装
 
 因此集成时把 overlay_ldr.c 拆开:
 
-- `Pinyin_LoadOnce()`:cookie 检查 + FS_LoadOverlay(0,0) +
-  清 cookie,幂等,返回成功/已加载。stub 与 overlay 60
-  包装都调它。
+- `Pinyin_LoadOnce()`:cookie 三态 + FS_LoadOverlay(0,0),
+  幂等,返回成功/已加载。cookie:魔数 0x50494E59=未加载,
+  1=加载中(FS 调用前置位,防 stub 与 overlay 60 sinit 并发
+  双重加载),0=已加载,魔数+n=已失败 n 次(失败恢复到该
+  状态可重试),魔数+3=失败锁存不再尝试(防重试风暴)。
+  stub 与 overlay 60 包装都调它;包装在 LoadOnce 返回
+  加载中/失败时仍遍历原 sinit(不依赖 overlay 0)。
 - overlay 60 包装:调 Pinyin_LoadOnce 后再遍历原 sinit。
 - 白金构建删掉 LazyMain(死代码,省 40~56 字节)。
 
-若 loader 实在不能拆,备选是 stub 直调 FS 版
-(168 字节):构建时导出 loadCookie 地址
-(ND_LOADER_COOKIE_ADDR),stub 加载成功后清 cookie,
-效果等价,但 stub 更大、耦合更硬。
+若 loader 实在不能拆,备选是 stub 直调 FS 版:构建时导出
+loadCookie 地址(ND_LOADER_COOKIE_ADDR),stub 加载成功后
+清 cookie。注意该备选没有 cookie 三态/失败封顶保护,
+仅作历史备选记录,当前构建不使用。
 
 ### 重入与并发
 
 - 加载期间的重入(state=1)回退原函数,不递归加载。
-- state 检查与置位之间被中断打断:中断里可能先完成加载
-  并置 state=2,主线恢复后会再调一次 Pinyin_LoadOnce,
-  靠其幂等性无害 [推测]。
+- stub 与 overlay 60 sinit 并发:先开始一方把 cookie 置 1,
+  另一方 LoadOnce 返回 0 不再调 FS_LoadOverlay;stub 侧
+  回退原函数且 state 复位 0,下次调用 cookie 已为 0 时
+  正常分发。失败一方把 cookie 恢复为魔数+n,重试上限
+  3 次后锁存,此后 hooked 调用只回退不再读卡带。
+- state 检查与置位之间被中断打断:靠 cookie 三态与
+  LoadOnce 幂等性收敛 [推测,未实机]。
 - [未验证] 若首次被钩调用发生在游戏自己加载另一个
   overlay 的 sinit 内部,嵌套 FS_LoadOverlay 是否安全
   不知道。缓解:可选地再给 game_opening(overlay 77,
@@ -266,7 +282,7 @@ NativeNameIn_Install(其 CaptureRetailTables 可能把已安装
 
 按优先顺序:
 
-1. 合并构建+删 LazyMain(推荐,估算 222~262/300)。
+1. 合并构建+删 LazyMain(当前方案,构建 #4 实测 284/300)。
 2. stub 瘦身:去掉回退重放路径(失败即崩,约省 40 字节,
    stub 约 112 字节)——不推荐,失去安全退化。
 3. 更早注入点单独使用(overlay 77 sinit 或 NitroMain

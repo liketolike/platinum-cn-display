@@ -206,9 +206,12 @@ String_CopyChars(String* dest, const u16* src)。
 用 CharTable.txt 编码生成 `src/preset_names.h`(1536 字节)。
 文本 421 保持中文(选择列表中文显示,靠 setter 反查存日文)。
 
-钩子路由:劲敌 getter 走 arm9 loading stub(选择子 2,stub 由
-152 增至 164 字节,clang 实测;loader 本机 clang 估算约 128 字节,
-合计约 292/300,构建断言为准)。两个 setter 与主角对话钩为
-8 字节直跳 overlay(与记录钩子同级),假设起名/对话时模块已
-加载,**未实机验证**。setter 入口含 PC 相对 ldr,不重放,整段
-重实现;非预设名行为与原函数一致。
+钩子路由:劲敌 getter/setter、主角 setter、主角对话全部走
+arm9 loading stub(选择子 2/3/4/5,stub 第二轮修复后 192
+字节 clang 实测;构建 #4 实测 loader+stub 合计 284/300,
+第二轮估算约 292~300,构建断言为准),不直跳 overlay,
+**未实机验证**。setter 入口含 PC 相对 ldr,不重放,整段
+重实现;非预设名行为与原函数一致。劲敌 getter 的 arm9 内
+BL 调用点经日版 arm9 调用图扫描仅 2 处(见上表);overlay
+内调用者未经二进制枚举,经 StringTemplate_SetRivalName
+间接到达的路径以 pret 源码为准。

@@ -5,8 +5,8 @@ An add-on patch built on top of
 (Platinum, Japanese ROM): the game UI is fully in Chinese and Pokémon
 are shown with **Chinese species names** in the party, boxes, summary
 screens, battles, and elsewhere, while the nickname field stored in
-the save data keeps the **Japanese species name**, so the save stays
-byte-compatible with the Japanese original and legality is unaffected.
+the save data keeps the **Japanese species name**, so the save is
+designed to stay byte-compatible with the Japanese original.
 Record systems such as the Hall of Fame, TV programs, and the adventure
 log likewise store Japanese names and display Chinese names, so records
 stay readable when the save is loaded in the unmodified Japanese game.
@@ -39,8 +39,14 @@ names:
   convert names at the storage/display boundary; addresses and methods
   are documented in RECORD_ADDRESSES.md.
 - The module is merged into Xzonn's pinyin overlay 0, with a stub in
-  arm9 that guarantees it is loaded before first use and falls back to
-  stock behavior on failure (see LOADING.md).
+  arm9 that loads it before first use through the main and
+  preset-name hooks and falls back to stock behavior for those hooks
+  if loading fails (the preset-name setters then store a chosen
+  Chinese preset as-is, like the stock translation). Record-system
+  hooks enter the overlay directly and rely on the module already
+  having been loaded through the main hooks during normal play; if
+  the module load itself failed, those record paths are not safe.
+  See LOADING.md and AUDIT.md for the exact residual risk.
 - Preset player/rival names: the rival-name getter returns the Chinese
   preset name for display where the game reads the rival name through
   that getter (dialogue and rival battles); the name setters convert
@@ -63,11 +69,21 @@ names:
   `Patch-Pt.xzp` with NitroPatcher.
 - **Do not give Pokémon Chinese nicknames**, and do not rename boxes
   in Chinese: those are outside the scope of this patch and would be
-  stored as garbled text in the save. For the player and rival, use a
-  preset name (displayed in Chinese, stored in Japanese) or a kana
-  name (shown as-is).
+  stored as garbled text in the save. Box names, mail text and
+  easy-chat phrases are likewise outside the scope: Chinese input
+  there is stored as Chinese-encoded text. For the player and rival,
+  use a preset name (displayed in Chinese, stored in Japanese) or a
+  kana name (shown as-is).
 - Records already created with the stock translation patch cannot be
   repaired retroactively.
+- Known omissions: trainer-card/continue/battle-intro/OT player
+  names and trainer names already copied into records still show
+  Japanese; in-game trade preset nicknames show Japanese;
+  GBA-migrated Pokémon may show their stored Japanese/foreign name
+  in Pal Park paths that read the nickname field directly; a true
+  nickname exactly equal to a species/egg/bad-egg name is treated
+  as "not nicknamed" at record boundaries (the save stays Japanese,
+  only the distinction inside that record is lost).
 
 ## Building
 
@@ -85,7 +101,7 @@ Xzonn repository.
   (see LICENSE.texts.txt in the Xzonn repository).
 - Xzonn's build code is GPLv3 (see LICENSE.txt in the Xzonn repository).
 - The display-layer module code in this repository (`src/`, `tools/`)
-  is released under GPLv3.
+  is released under GPLv3 (see LICENSE).
 - Pokémon and related names are trademarks of Nintendo, Creatures, and
   GAME FREAK. This is an unofficial fan patch, not affiliated with the
   official rights holders, and must not be used commercially.

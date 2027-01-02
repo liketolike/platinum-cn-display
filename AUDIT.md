@@ -34,8 +34,8 @@ arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
   (原目标校验;直跳 overlay,同残留风险)。
 - 0x020EF67C:TV 节目表指针 -> 显示包装函数(原值校验)。
 - 0x020F8834 零区:loader(拆 LoadOnce、删白金死代码)+ stub
-  (196 字节,clang 组装实测;loader+stub 构建断言 <=0x12C,
-  构建 #3 实测合计约 244 字节,验收修复后估算约 276 字节)。
+  (第二轮修复后 stub 192 字节,clang 组装实测;loader+stub
+  构建断言 <=0x12C,构建 #4 实测非零范围 284/300 字节)。
   stub 全 32 位魔数比较,钩子分发表在 overlay 魔数之后;
   无 nd_addrs.h 时组装直接报错,占位地址不能出货。
 - overlay 表 0 号/60 号、arena-low:沿用 Xzonn 现有改写,
@@ -92,7 +92,7 @@ arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
 
 - integrate.py 锚点 dry-run:全部锚点在 Xzonn 固定 commit
   54a3ab6 上恰好命中一次。
-- 全部源码 clang ARMv5TE Thumb 编译零警告;stub 196 字节,
+- 全部源码 clang ARMv5TE Thumb 编译零警告;stub 192 字节,
   链接到零区地址后回退 BL 目标逐一核对。
 - mock 模拟关键路径:蛋记录中日互转、真昵称蛋名、空昵称、
   物种越界、记录字段填充、预设名回退逻辑。
@@ -101,5 +101,26 @@ arm9 字节改动(全部带原字节/原目标校验,失败中止构建):
 
 ## 未验证(需 Actions 构建 + K 实机)
 
-- Actions 构建 #4 全流程、loader+stub 实际大小、静态校验输出。
+- Actions 构建 #5 全流程、loader+stub 实际大小(估算约
+  292~300/300,构建断言为准)、静态校验输出。
 - 全部游戏内行为,见 TESTING.md。静态验证不等于实机可用。
+
+## 2027-01-02 第二轮审计合并修复
+
+- P0 hooks.S 记录序言销毁 r3 活参数:换审计验证序列,汇编
+  验证 r0-r3/lr/sp/r4 全恢复;verify 查序言指令模式 x3。
+- P1 stub 回退 BL/BLX 改 ldr/bx(+12),瘦身 -16,stub 192
+  字节;verify 查池字与零区无 BL/BLX 指向 entry+8。
+- P1 loader cookie 三态(魔数/1/0)+失败计数魔数+3 锁存,
+  防双重加载与重试风暴;stub state 一致性见 DESIGN/LOADING。
+- R1-R13 写/读钩子与记录转换全项修复,见 DESIGN 第二轮节;
+  pret 顺序证据写入 name_display.c 头注释。
+- 构建链 H1-H6/M1/M4/M5/M7/M8:精确符号比对、黄金哈希、
+  生成断言+CI 重生成 diff、metadata commit、文件清单/CRC/
+  overlay 表、TESTING 盲区、已知遗漏补全、LICENSE 引用。
+- 本地验证:clang ARMv5TE -Wall -Wextra -Werror 零警告;
+  mock 模拟 54 项关键分支全过;integrate dry-run 锚点全中;
+  名表重生成与仓库文件逐字节一致;verify 对构建 #4 产物
+  报出 6 项旧问题(metadata 无 commit、旧序言、回退池字缺失
+  x3、BL/BLX 回退尾),其余检查通过。
+- 残留见 DESIGN 第二轮节末。静态验证不等于实机可用。
