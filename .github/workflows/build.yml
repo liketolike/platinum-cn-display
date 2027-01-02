@@ -1,4 +1,4 @@
-name: Build Platinum name-display patch
+name: Build Gen4 name-display patches
 
 on:
   workflow_dispatch:
@@ -20,6 +20,21 @@ jobs:
   build-font:
     # Same approach as Xzonn's own CI: fonts are rendered on Windows
     # with SimSun + MS Gothic, then the Linux build uses them prebuilt.
+    # One job per group; the whole out/ tree is uploaded so archive
+    # paths are preserved for every group layout.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: DP
+            primary: D
+            font: graphic/font.narc
+          - group: Pt
+            primary: Pt
+            font: graphic/pl_font.narc
+          - group: HGSS
+            primary: HG
+            font: a/0/1/6
     runs-on: windows-latest
     steps:
       - name: Clone Xzonn translation (pinned)
@@ -34,20 +49,54 @@ jobs:
       - name: Install dependencies
         working-directory: xzonn
         run: python -m pip install -r requirements.txt
-      - name: Build Platinum font
+      - name: Build ${{ matrix.group }} font
         working-directory: xzonn
         run: |
-          python scripts/gen4_build.py archive Pt graphic/pl_font.narc
+          python scripts/gen4_build.py archive ${{ matrix.primary }} ${{ matrix.font }}
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: font-pt
-          path: xzonn/out/Pt/data/graphic/pl_font.narc
+          name: font-${{ matrix.group }}
+          path: xzonn/out
           if-no-files-found: error
           retention-days: 1
 
   build-patch:
     needs: build-font
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: DP
+            games: D,P
+            verify_games: "D P"
+            pinyin_games: "D P"
+            preset_text: DP
+            preset_bank: "368"
+            preset_count: "46"
+            preset_header: preset_names_DP.h
+            golden_mode: bootstrap
+            artifact: Patch-DP-name-display-bootstrap
+          - group: Pt
+            games: Pt
+            verify_games: "Pt"
+            pinyin_games: "Pt"
+            preset_text: Pt
+            preset_bank: "421"
+            preset_count: "48"
+            preset_header: preset_names.h
+            golden_mode: require
+            artifact: Patch-Pt-name-display
+          - group: HGSS
+            games: HG,SS
+            verify_games: "HG SS"
+            pinyin_games: "HGSS"
+            preset_text: HGSS
+            preset_bank: "247"
+            preset_count: "46"
+            preset_header: preset_names_HGSS.h
+            golden_mode: bootstrap
+            artifact: Patch-HGSS-name-display-bootstrap
     runs-on: ubuntu-latest
     container:
       image: xzonn/devkitarm:20250824
@@ -68,8 +117,8 @@ jobs:
       - name: Download prebuilt font
         uses: actions/download-artifact@v4
         with:
-          name: font-pt
-          path: xzonn/out/Pt/data/graphic
+          name: font-${{ matrix.group }}
+          path: xzonn/out
       - uses: astral-sh/setup-uv@v7
       - name: Install Python dependencies
         working-directory: xzonn
@@ -77,6 +126,8 @@ jobs:
           uv venv --python 3.12
           uv pip install -r requirements.txt
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Config self-checks
+        run: python3 repo/tools/test_game_config.py repo
       - name: Regenerate name tables and diff against repository
         run: |
           python3 repo/tools/gen_jp_names.py \
@@ -84,42 +135,90 @@ jobs:
             xzonn/files/CharTable.txt /tmp/jp_species_names.h
           diff -u repo/src/jp_species_names.h /tmp/jp_species_names.h
           python3 repo/tools/gen_preset_names.py \
-            xzonn/texts/Pt/zh_Hans/opening_name.json \
+            --expected-count ${{ matrix.preset_count }} \
+            --bank ${{ matrix.preset_bank }} \
+            xzonn/texts/${{ matrix.preset_text }}/zh_Hans/opening_name.json \
             xzonn/files/CharTable.txt /tmp/preset_names.h
-          diff -u repo/src/preset_names.h /tmp/preset_names.h
+          diff -u repo/src/${{ matrix.preset_header }} /tmp/preset_names.h
       - name: Integrate name-display module
         run: |
-          python3 repo/tools/integrate.py --xzonn xzonn --repo repo
-      - name: Build pinyin overlay with module (for stub addresses)
-        working-directory: xzonn
-        run: make --no-print-directory -C asm/pinyin_keyboard/overlay GAME=Pt
-      - name: Generate stub addresses from overlay ELF
+          python3 repo/tools/integrate.py --xzonn xzonn --repo repo \
+            --games ${{ matrix.games }}
+      - name: Build pinyin overlay(s) + loader(s) with module
         run: |
-          python3 repo/tools/gen_stub_addrs.py \
-            --overlay-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_0000.elf \
-            --out xzonn/asm/pinyin_keyboard/overlay_ldr/src/nd_addrs.h \
-            --symbols-out /tmp/nd_symbols.json \
-            --symbols-ld xzonn/asm/pinyin_keyboard/common/symbols_Pt.ld
-      - name: Build Platinum patch
+          set -eu
+          for game in ${{ matrix.pinyin_games }}; do
+            make --no-print-directory -C xzonn/asm/pinyin_keyboard/overlay GAME=$game
+            elf=$(ls xzonn/asm/pinyin_keyboard/build/*_overlay_*.elf | grep -v ldr | grep -i "build/${game}_" || true)
+            if [ -z "$elf" ]; then
+              elf=$(ls xzonn/asm/pinyin_keyboard/build/*_overlay_*.elf | grep -v ldr | head -1)
+            fi
+            symbols_ld=$(ls xzonn/asm/pinyin_keyboard/common/symbols_*.ld | grep -E "symbols_(${game})\.ld" | head -1)
+            python3 repo/tools/gen_stub_addrs.py --game $game \
+              --overlay-elf "$elf" \
+              --out xzonn/asm/pinyin_keyboard/overlay_ldr/src/nd_addrs.h \
+              --symbols-out /tmp/nd_symbols_${game}.json \
+              --symbols-ld "$symbols_ld"
+            make --no-print-directory -C xzonn/asm/pinyin_keyboard/overlay_ldr GAME=$game
+          done
+          ls -l xzonn/asm/pinyin_keyboard/build/
+      - name: Build ${{ matrix.group }} patch(es)
         working-directory: xzonn
-        run: make Pt
-      - name: Verify patch (static checks, strict)
+        run: make ${{ matrix.group }}
+      - name: Verify patch(es) (static checks, strict)
         run: |
-          python3 repo/tools/verify_patch.py --strict \
-            --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn \
-            --symbols /tmp/nd_symbols.json \
-            --loader-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_ldr.elf \
-            --overlay-elf xzonn/asm/pinyin_keyboard/build/pt_overlay_0000.elf \
-            --repo repo --expect-commit "${{ github.sha }}"
-          ls -l xzonn/out/Patch-Pt.xzp
-          sha256sum xzonn/out/Patch-Pt.xzp
+          set -eu
+          for game in ${{ matrix.verify_games }}; do
+            case $game in
+              D|P) pinyin=$game ;;
+              Pt) pinyin=Pt ;;
+              HG|SS) pinyin=HGSS ;;
+            esac
+            overlay_elf=$(ls xzonn/asm/pinyin_keyboard/build/*_overlay_*.elf | grep -v ldr | grep -i "build/${pinyin}_" || ls xzonn/asm/pinyin_keyboard/build/*_overlay_*.elf | grep -v ldr | head -1)
+            loader_elf=$(ls xzonn/asm/pinyin_keyboard/build/*_overlay_ldr.elf | grep -i "build/${pinyin}_" || ls xzonn/asm/pinyin_keyboard/build/*_overlay_ldr.elf | head -1)
+            python3 repo/tools/verify_patch.py --strict \
+              --game $game --golden-mode ${{ matrix.golden_mode }} \
+              --xzp xzonn/out/Patch-${game}.xzp --xzonn xzonn \
+              --symbols /tmp/nd_symbols_${pinyin}.json \
+              --loader-elf "$loader_elf" \
+              --overlay-elf "$overlay_elf" \
+              --repo repo --expect-commit "${{ github.sha }}"
+            ls -l xzonn/out/Patch-${game}.xzp
+            sha256sum xzonn/out/Patch-${game}.xzp
+          done
+          if [ "${{ matrix.golden_mode }}" = "bootstrap" ]; then
+            echo "::warning::${{ matrix.group }} verified in BOOTSTRAP mode: no golden manifest pinned yet, artifacts are NOT releasable. Review the gen_golden candidates, pin tools/golden/<game>.json in a separate commit, then re-run in require mode." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Generate golden candidates (bootstrap groups only)
+        if: matrix.golden_mode == 'bootstrap'
+        run: |
+          set -eu
+          mkdir -p /tmp/golden-candidates
+          for game in ${{ matrix.verify_games }}; do
+            python3 repo/tools/gen_golden.py --game $game \
+              --xzp xzonn/out/Patch-${game}.xzp --xzonn xzonn \
+              --out /tmp/golden-candidates/${game}.json
+          done
+      - name: Upload golden candidates
+        if: matrix.golden_mode == 'bootstrap'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-candidates-${{ matrix.group }}
+          path: /tmp/golden-candidates
+          if-no-files-found: error
       - name: Mutation self-test (every gate must catch its mutant)
         run: |
-          python3 repo/tools/test_verify_mutations.py \
-            --xzp xzonn/out/Patch-Pt.xzp --xzonn xzonn --repo repo
+          set -eu
+          for game in ${{ matrix.verify_games }}; do
+            python3 repo/tools/test_verify_mutations.py \
+              --game $game \
+              --xzp xzonn/out/Patch-${game}.xzp --xzonn xzonn --repo repo
+          done
       - name: Upload patch artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Patch-Pt-name-display
-          path: xzonn/out/Patch-Pt.xzp
+          # Bootstrap artifacts carry the -bootstrap suffix so
+          # they can never be mistaken for a releasable patch.
+          name: ${{ matrix.artifact }}
+          path: xzonn/out/Patch-*.xzp
           if-no-files-found: error
