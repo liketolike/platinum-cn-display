@@ -6,12 +6,13 @@
  * the save keeps the Japanese species name, so stock PKHeX shows the
  * Japanese name and legality is unaffected.
  *
- * Strategy (see DESIGN.md): hook only the two central functions in
- * arm9 pokemon.c:
- *   1. BoxPokemon_GetValue  (read/display side)
- *   2. BoxPokemon_SetValue  (write side)
- * plus keep the NPC-trade preset-nickname text bank (fld_trade) Japanese
- * at text-build time, exactly like Xzonn's japanese-names variant.
+ * Strategy (see DESIGN.md): the species-name conversion sits on the
+ * two central functions in arm9 pokemon.c (BoxPokemon_GetDataInternal
+ * read side, BoxPokemon_SetDataInternal write side); record systems
+ * and preset trainer names add their own boundary hooks in
+ * record_hooks.c / trainer_name.c. The NPC-trade preset-nickname text
+ * bank (fld_trade) stays Japanese at text-build time, exactly like
+ * Xzonn's japanese-names variant.
  *
  * JP addresses are in ADDRESSES.md; at build time they are provided
  * via symbols_Pt.ld (see tools/integrate.py in the repository).
@@ -24,6 +25,8 @@
 /* ---- PokemonDataParam values (pret/pokeplatinum generated list) ---- */
 enum {
     MON_DATA_SPECIES = 5,          /* verify against generated/pokemon_data_params.txt */
+    MON_DATA_LANGUAGE = 12,
+    LANGUAGE_JAPANESE = 1,
     MON_DATA_IS_EGG = 76,          /* verify */
     MON_DATA_HAS_NICKNAME = 77,
     MON_DATA_NICKNAME = 117,
@@ -61,7 +64,6 @@ extern void BoxPokemon_SetValue_Orig(BoxPokemon *boxMon, int param, const void *
 extern void MessageLoader_GetSpeciesName(u32 species, int heapID, u16 *dst);
 extern void String_CopyChars(String *dest, const u16 *src);
 extern void String_ToChars(const String *str, u16 *dest, u32 maxLen);
-extern int CharCode_Compare(const u16 *a, const u16 *b); /* 0 if equal (verify) */
 
 /* Recursion guard: our hooks call the original Get/SetValue with other
  * params; the trampoline must route those to the original directly.
@@ -74,6 +76,33 @@ static volatile int sRawMode;
  * at storage/display boundaries; raw mode is the fallback for call
  * sites that cannot be converted centrally. */
 void NameDisplay_SetRawMode(int raw) { sRawMode = raw; }
+
+/* Bounded name equality: never scans past limit u16, so a record field
+ * without a terminator cannot run away. Equal means both strings end
+ * at the same position within the limit. */
+static int NameEqualsBounded(const u16 *a, const u16 *b, int limit)
+{
+    int i;
+    for (i = 0; i < limit; i++) {
+        if (a[i] != b[i])
+            return 0;
+        if (a[i] == CHAR_EOS)
+            return 1;
+    }
+    return 0;
+}
+
+static int NameEquals(const u16 *a, const u16 *b)
+{
+    return NameEqualsBounded(a, b, MON_NAME_LEN + 1);
+}
+
+/* Fetch a Chinese species/egg name and force termination. */
+static void GetChineseName(u32 species, u16 *buf)
+{
+    MessageLoader_GetSpeciesName(species, HEAP_ID_SYSTEM, buf);
+    buf[MON_NAME_LEN] = CHAR_EOS;
+}
 
 /* ------------------------------------------------------------------ */
 /* Read side: display Chinese species name when not nicknamed.        */
@@ -109,8 +138,7 @@ u32 NameDisplay_GetValue(BoxPokemon *boxMon, int param, void *dest)
      * what the stored nickname would have shown, so the species inside
      * the egg is not leaked. */
     u16 nameBuf[MON_NAME_LEN + 1];
-    MessageLoader_GetSpeciesName(isEgg ? SPECIES_EGG : species,
-                                 HEAP_ID_SYSTEM, nameBuf);
+    GetChineseName(isEgg ? SPECIES_EGG : species, nameBuf);
 
     if (param == MON_DATA_NICKNAME) {
         u16 *buf = (u16 *)dest;
@@ -145,11 +173,6 @@ u32 NameDisplay_GetValue(BoxPokemon *boxMon, int param, void *dest)
 /*   species name directly in one path; that is caught by comparing   */
 /*   against the Chinese species name of this mon.)                   */
 /* ------------------------------------------------------------------ */
-static int NameEquals(const u16 *a, const u16 *b)
-{
-    return CharCode_Compare(a, b) == 0;
-}
-
 void NameDisplay_SetValue(BoxPokemon *boxMon, int param, const void *value)
 {
     if (sInHook) {
@@ -194,24 +217,39 @@ void NameDisplay_SetValue(BoxPokemon *boxMon, int param, const void *value)
             for (i = 0; i < MON_NAME_LEN + 1; i++)
                 input[i] = src[i];
         }
+        input[MON_NAME_LEN] = CHAR_EOS;
 
         sInHook = 1;
         u32 species = BoxPokemon_GetValue_Orig(boxMon, MON_DATA_SPECIES, NULL);
+        u32 isEgg = BoxPokemon_GetValue_Orig(boxMon, MON_DATA_IS_EGG, NULL);
+        u32 language = BoxPokemon_GetValue_Orig(boxMon, MON_DATA_LANGUAGE, NULL);
         sInHook = 0;
 
-        u16 cnSpecies[MON_NAME_LEN + 1];
-        u16 cnEgg[MON_NAME_LEN + 1];
-        MessageLoader_GetSpeciesName(species, HEAP_ID_SYSTEM, cnSpecies);
-        MessageLoader_GetSpeciesName(SPECIES_EGG, HEAP_ID_SYSTEM, cnEgg);
-
+        /* Range-check the species before any text-bank lookup: a
+         * corrupt species id must not index the message bank. */
         const u16 *jpName = NULL;
-        if (species < JP_SPECIES_NAME_COUNT &&
-            (NameEquals(input, cnSpecies) ||
-             NameEquals(input, sJpSpeciesNames[species]))) {
-            jpName = sJpSpeciesNames[species];
-        } else if (NameEquals(input, cnEgg) ||
-                   NameEquals(input, sJpSpeciesNames[SPECIES_EGG])) {
-            jpName = sJpSpeciesNames[SPECIES_EGG];
+        if (input[0] == CHAR_EOS) {
+            /* Empty name: fall back to species-name behaviour instead
+             * of storing a blank nickname with hasNickname set. */
+            if (species < JP_SPECIES_NAME_COUNT)
+                jpName = sJpSpeciesNames[isEgg ? SPECIES_EGG : species];
+        } else if (species < JP_SPECIES_NAME_COUNT) {
+            u16 cnSpecies[MON_NAME_LEN + 1];
+            GetChineseName(species, cnSpecies);
+            if (NameEquals(input, cnSpecies) ||
+                NameEquals(input, sJpSpeciesNames[species])) {
+                jpName = sJpSpeciesNames[species];
+            } else if (isEgg) {
+                /* Egg-name substitution only on the egg path (daycare
+                 * egg creation writes the Chinese egg name). Typing
+                 * the egg name as a nickname for a hatched Pokemon is
+                 * a real nickname and is preserved below. */
+                u16 cnEgg[MON_NAME_LEN + 1];
+                GetChineseName(SPECIES_EGG, cnEgg);
+                if (NameEquals(input, cnEgg) ||
+                    NameEquals(input, sJpSpeciesNames[SPECIES_EGG]))
+                    jpName = sJpSpeciesNames[SPECIES_EGG];
+            }
         }
 
         if (jpName) {
@@ -233,19 +271,26 @@ void NameDisplay_SetValue(BoxPokemon *boxMon, int param, const void *value)
         }
 
         /* A stored name that is neither the Chinese nor the Japanese
-         * species/egg name is a real nickname. Some restore paths
+         * species name is a real nickname. Some restore paths
          * (Battle Tower Wi-Fi team, photo album) write it back via
          * MON_DATA_NICKNAME[_STRING] without setting hasNickname;
          * without the flag the read hook would show the Chinese
          * species name and hide the real nickname. Set the flag so
-         * the nickname displays as-is. (Stage 3, unverified.) */
+         * the nickname displays as-is. Exception: a foreign-language
+         * Pokemon's un-nicknamed species name also matches neither
+         * table; do not mislabel it as nicknamed. (Restore paths
+         * build a Japanese-language temp mon, so they still get the
+         * flag; a foreign true nickname restored that way would be
+         * shown as the Chinese species name - accepted ambiguity.) */
         if (param == MON_DATA_NICKNAME || param == MON_DATA_NICKNAME_STRING) {
             BoxPokemon_SetValue_Orig(boxMon, param, value);
-            sInHook = 1;
-            u8 hasNickname = 1;
-            BoxPokemon_SetValue_Orig(boxMon, MON_DATA_HAS_NICKNAME,
-                                     &hasNickname);
-            sInHook = 0;
+            if (language == LANGUAGE_JAPANESE || language == 0) {
+                sInHook = 1;
+                u8 hasNickname = 1;
+                BoxPokemon_SetValue_Orig(boxMon, MON_DATA_HAS_NICKNAME,
+                                         &hasNickname);
+                sInHook = 0;
+            }
             return;
         }
     }
@@ -272,20 +317,36 @@ void NameDisplay_SetValue(BoxPokemon *boxMon, int param, const void *value)
 /* ------------------------------------------------------------------ */
 static void CopyName(u16 *out, const u16 *in, int outLen)
 {
-    int i;
-    for (i = 0; i < outLen - 1 && in[i] != CHAR_EOS; i++)
+    /* Fill the whole field: name + terminator + terminator padding,
+     * so no uninitialised stack bytes leak into a save record. */
+    int i = 0;
+    while (i < outLen - 1 && in[i] != CHAR_EOS) {
         out[i] = in[i];
-    out[i] = CHAR_EOS;
+        i++;
+    }
+    for (; i < outLen; i++)
+        out[i] = CHAR_EOS;
 }
 
 /* in: name as read through the display hook (Chinese if not
  * nicknamed). out: name to store in the save (Japanese). */
 void NameDisplay_ConvertForStorage(u32 species, const u16 *in, u16 *out, int outLen)
 {
-    if (species < JP_SPECIES_NAME_COUNT) {
+    /* Egg in a record (e.g. Hall of Fame party with an egg): the
+     * stored species is the species inside the egg, but the name is
+     * the egg name. Convert it regardless of species. */
+    {
+        u16 cnEgg[MON_NAME_LEN + 1];
+        GetChineseName(SPECIES_EGG, cnEgg);
+        if (NameEqualsBounded(in, cnEgg, outLen)) {
+            CopyName(out, sJpSpeciesNames[SPECIES_EGG], outLen);
+            return;
+        }
+    }
+    if (species >= 1 && species < JP_SPECIES_NAME_COUNT) {
         u16 cn[MON_NAME_LEN + 1];
-        MessageLoader_GetSpeciesName(species, HEAP_ID_SYSTEM, cn);
-        if (NameEquals(in, cn)) {
+        GetChineseName(species, cn);
+        if (NameEqualsBounded(in, cn, outLen)) {
             CopyName(out, sJpSpeciesNames[species], outLen);
             return;
         }
@@ -297,10 +358,18 @@ void NameDisplay_ConvertForStorage(u32 species, const u16 *in, u16 *out, int out
  * out: name to display (Chinese species name). */
 void NameDisplay_ConvertForDisplay(u32 species, const u16 *stored, u16 *out, int outLen)
 {
-    if (species < JP_SPECIES_NAME_COUNT &&
-        NameEquals(stored, sJpSpeciesNames[species])) {
+    /* Stored Japanese egg name (old or new record) displays as the
+     * Chinese egg name, whatever species the record carries. */
+    if (NameEqualsBounded(stored, sJpSpeciesNames[SPECIES_EGG], outLen)) {
+        u16 cnEgg[MON_NAME_LEN + 1];
+        GetChineseName(SPECIES_EGG, cnEgg);
+        CopyName(out, cnEgg, outLen);
+        return;
+    }
+    if (species >= 1 && species < JP_SPECIES_NAME_COUNT &&
+        NameEqualsBounded(stored, sJpSpeciesNames[species], outLen)) {
         u16 cn[MON_NAME_LEN + 1];
-        MessageLoader_GetSpeciesName(species, HEAP_ID_SYSTEM, cn);
+        GetChineseName(species, cn);
         CopyName(out, cn, outLen);
         return;
     }
@@ -314,8 +383,8 @@ void NameDisplay_ConvertForDisplay(u32 species, const u16 *stored, u16 *out, int
 int NameDisplay_FindSpeciesByJapaneseName(const u16 *name)
 {
     int i;
-    for (i = 1; i < JP_SPECIES_NAME_COUNT; i++) {
-        if (NameEquals(name, sJpSpeciesNames[i]))
+    for (i = 1; i <= SPECIES_EGG; i++) {
+        if (NameEqualsBounded(name, sJpSpeciesNames[i], 12))
             return i;
     }
     return -1;
@@ -324,10 +393,10 @@ int NameDisplay_FindSpeciesByJapaneseName(const u16 *name)
 int NameDisplay_FindSpeciesByChineseName(const u16 *name)
 {
     int i;
-    for (i = 1; i < JP_SPECIES_NAME_COUNT; i++) {
+    for (i = 1; i <= SPECIES_EGG; i++) {
         u16 cn[MON_NAME_LEN + 1];
-        MessageLoader_GetSpeciesName(i, HEAP_ID_SYSTEM, cn);
-        if (NameEquals(name, cn))
+        GetChineseName(i, cn);
+        if (NameEqualsBounded(name, cn, 12))
             return i;
     }
     return -1;
@@ -347,7 +416,7 @@ void NameDisplay_ConvertForDisplayNoSpecies(const u16 *stored, u16 *out, int out
     int species = NameDisplay_FindSpeciesByJapaneseName(stored);
     if (species >= 0) {
         u16 cn[MON_NAME_LEN + 1];
-        MessageLoader_GetSpeciesName(species, HEAP_ID_SYSTEM, cn);
+        GetChineseName(species, cn);
         CopyName(out, cn, outLen);
     } else {
         CopyName(out, stored, outLen);

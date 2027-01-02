@@ -55,7 +55,9 @@ void NameDisplay_HallOfFameAddEntry(void *hallOfFame, const void *party, const v
     HallOfFame_AddEntry_Orig(hallOfFame, party, date);
     u8 *hof = (u8 *)hallOfFame;
     int next = (int)Rd32(hof, 0x2AA8);
-    int entry = (next + 29) % 30; /* just-written entry; idempotent if none */
+    if (next < 0 || next >= 30)
+        return; /* corrupt index: do not touch the save */
+    int entry = next ? next - 1 : 29; /* just-written entry */
     u8 *mon = hof + entry * 0x16C;
     int i;
     for (i = 0; i < 6; i++, mon += 0x3C) {
@@ -144,12 +146,34 @@ int NameDisplay_TVLoadMessage(void *fieldSystem, void *template_, void *episode)
     u8 *ep = (u8 *)episode;
     u8 *details = ep ? *(u8 **)(ep + 0x14) : NULL;
     u8 *seg = NULL;
-    if (details && (u32)details >= 0x02000000 && (u32)details < 0x02400000)
+    /* The details+8 segment offset is derived from the US
+     * decompilation, not verified on the JP binary. Only rewrite the
+     * nickname in place if every check passes: aligned pointer, the
+     * whole segment (species + nickname u16[11] at +0x06) inside main
+     * RAM, a plausible species, and a terminator inside the nickname
+     * field. Any failure leaves memory untouched and runs the
+     * original (Japanese name shown, nothing corrupted). */
+    if (details && ((u32)details & 3) == 0 &&
+        (u32)details >= 0x02000000 &&
+        (u32)details + 8 + 0x06 + 22 <= 0x02400000)
         seg = details + 8;
     if (!seg)
         return TVSegment_LoadMessage_RateThatNameChange_Orig(fieldSystem, template_, episode);
 
     u16 species = Rd16(seg, 0);
+    if (species == 0 || species > 495)
+        return TVSegment_LoadMessage_RateThatNameChange_Orig(fieldSystem, template_, episode);
+    {
+        int k, terminated = 0;
+        for (k = 0; k < 11; k++) {
+            if (((u16 *)(seg + 0x06))[k] == 0xFFFF) {
+                terminated = 1;
+                break;
+            }
+        }
+        if (!terminated)
+            return TVSegment_LoadMessage_RateThatNameChange_Orig(fieldSystem, template_, episode);
+    }
     u16 backup[11], shown[11];
     int j;
     for (j = 0; j < 11; j++)
@@ -164,6 +188,13 @@ int NameDisplay_TVLoadMessage(void *fieldSystem, void *template_, void *episode)
 }
 
 /* ---- 5. Journal online events (no species stored; reverse lookup) ---- */
+/* FriendTrade (event type 9) has no creation function in the
+ * pret/pokeplatinum source: the type only appears in the save/get/
+ * print dispatch in journal.c, and the only creation call sites are
+ * CreateEventGotPokemonFromTrade (trade room) and
+ * CreateEventGotPokemonGTS (GTS), both hooked below. A legacy type-9
+ * record from another game still displays through
+ * JournalEntry_GetOnlineEventTrade, which is hooked for display. */
 /* RAM event 0x3A: pokemonName +0x22 (u16[12]). */
 static void *JournalCreateConvert(void *event)
 {

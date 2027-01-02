@@ -32,6 +32,13 @@
 @   .word prologue|1
 @ The prologues below pop {r3,lr} and branch to the C wrapper, which
 @ then sees the original arguments, stack (incl. 5th arg) and lr.
+@ Record trampolines enter the overlay directly (no stub selector:
+@ the arm9 zero area cannot fit three more fallback replays). Their
+@ callers (PC Hall of Fame, trade room, GTS) are only reachable
+@ in-game after party/box data has been read through the main get
+@ hook, which loads the module first; see AUDIT.md. If the module
+@ load itself failed earlier, these paths are not safe - accepted
+@ residual risk, load failure is not expected in normal play.
 @ Their *_Orig replay stubs are generated at build time from the
 @ original 12 entry bytes (tools/integrate.py, with instruction
 @ sanity checks) into replay_gen.S; they are not in this file.
@@ -39,16 +46,27 @@
     .syntax unified
     .thumb
 
-@ --- Module magic word: stub.S checks this after loading overlay 0.
-@ Address is exported to the stub build via generated nd_addrs.h.
+@ --- Module magic word + hook dispatch table: stub.S checks the
+@ magic after loading overlay 0, then dispatches through this table
+@ (selector order: get, set, rival getter, rival setter, player
+@ setter, player dialogue). Keeping the table in the overlay saves
+@ arm9 zero-area space in the stub. Magic address is exported to
+@ the stub build via generated nd_addrs.h; the table follows it.
     .section .text.name_display_magic, "ax", %progbits
     .align 2
     .global NameDisplay_Magic
 NameDisplay_Magic:
     .word 0x4E445350            @ 'NDSP'
+    .word NameDisplay_GetValue + 1
+    .word NameDisplay_SetValue + 1
+    .word NameDisplay_RivalName + 1
+    .word NameDisplay_SetRivalName + 1
+    .word NameDisplay_SetPlayerNameFromString + 1
+    .word NameDisplay_SetPlayerNameTemplate + 1
 
 @ --- Main-hook replay wrappers (called from C hooks as *_Orig) ---
     .section .text.name_display_replay, "ax", %progbits
+    .align 2
     .global BoxPokemon_GetValue_Orig
     .thumb_func
 BoxPokemon_GetValue_Orig:
@@ -58,6 +76,7 @@ BoxPokemon_GetValue_Orig:
     adds r1, r0, #0
     ldr r3, .Lget_orig
     bx r3
+    .align 2
 .Lget_orig:
     .word 0x02073E58 + 8 + 1
 
@@ -70,39 +89,36 @@ BoxPokemon_SetValue_Orig:
     adds r1, r0, #0
     ldr r3, .Lset_orig
     bx r3
+    .align 2
 .Lset_orig:
     .word 0x02074560 + 8 + 1
 
 @ --- Record entry-trampoline prologues (pop r3/lr saved by the
 @ 12-byte trampoline, then branch to the C wrapper) ---
     .section .text.name_display_prologue, "ax", %progbits
-    .global NameDisplay_HallGetPrologue
+    .align 2
+@ Each prologue: stack on entry is [saved r3][saved lr] from the
+@ 12-byte trampoline. Restore r3/lr/sp exactly, preserve r4 (via
+@ the saved-r3 stack slot), and jump to the C wrapper through a
+@ literal pool word so link distance cannot break the branch.
+    .macro ND_PROLOGUE name, wrapper
+    .global \name
     .thumb_func
-NameDisplay_HallGetPrologue:
-    push {r0}
-    ldr r0, [sp, #8]            @ saved lr (stack: r0, r3, lr)
-    mov lr, r0
-    pop {r0}
-    pop {r3}
+\name:
+    ldr r3, [sp]                @ restore r3 argument
+    str r4, [sp]                @ save r4 in the freed slot
+    ldr r4, [sp, #4]            @ saved lr
+    mov lr, r4
+    ldr r4, .L\name\()_wrapper
+    str r4, [sp, #4]            @ wrapper address into lr slot
+    ldr r4, [sp]                @ restore r4
     add sp, #4
-    b NameDisplay_HallOfFameGetEntry
-    .global NameDisplay_JournalTradePrologue
-    .thumb_func
-NameDisplay_JournalTradePrologue:
-    push {r0}
-    ldr r0, [sp, #8]
-    mov lr, r0
-    pop {r0}
-    pop {r3}
-    add sp, #4
-    b NameDisplay_JournalCreateTrade
-    .global NameDisplay_JournalGTSPrologue
-    .thumb_func
-NameDisplay_JournalGTSPrologue:
-    push {r0}
-    ldr r0, [sp, #8]
-    mov lr, r0
-    pop {r0}
-    pop {r3}
-    add sp, #4
-    b NameDisplay_JournalCreateGTS
+    pop {r3}                    @ wrapper address
+    bx r3
+    .align 2
+.L\name\()_wrapper:
+    .word \wrapper + 1
+    .endm
+    ND_PROLOGUE NameDisplay_HallGetPrologue, NameDisplay_HallOfFameGetEntry
+    ND_PROLOGUE NameDisplay_JournalTradePrologue, NameDisplay_JournalCreateTrade
+    ND_PROLOGUE NameDisplay_JournalGTSPrologue, NameDisplay_JournalCreateGTS

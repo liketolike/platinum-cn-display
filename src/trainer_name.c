@@ -10,9 +10,9 @@
  *
  * Hooks (JP Platinum arm9, see ADDRESSES.md):
  *   MiscSaveBlock_RivalName       0x02027420  getter, via loading stub
- *   MiscSaveBlock_SetRivalName    0x0202742C  setter, direct trampoline
- *   TrainerInfo_SetNameFromString 0x02025A94  setter, direct trampoline
- *   StringTemplate_SetPlayerName  0x0200B3D4  dialogue, direct trampoline
+ *   MiscSaveBlock_SetRivalName    0x0202742C  setter, via loading stub
+ *   TrainerInfo_SetNameFromString 0x02025A94  setter, via loading stub
+ *   StringTemplate_SetPlayerName  0x0200B3D4  dialogue, via loading stub
  *
  * The rival getter has exactly two callers in arm9 (dialogue template
  * and rival battle setup), both copy the returned chars immediately,
@@ -20,11 +20,12 @@
  * the dialogue hook are reimplemented in full (their entry bytes are
  * overwritten by trampolines and contain PC-relative loads, so they
  * are not replayed); original behaviour for non-preset names is
- * reproduced exactly. Direct trampolines assume the module is loaded,
- * like the record hooks: the setters run from the naming flow (which
- * loads the pinyin overlay for name input) and the dialogue hook runs
- * in the field, after the main hooks have loaded the module. This
- * loading assumption is UNVERIFIED on hardware/emulator.
+ * reproduced exactly. All four trampolines go through the arm9
+ * loading stub (stub.S selectors 2-5), which loads the module on
+ * first use and falls back to the original behaviour if loading
+ * fails, so choosing a preset name without ever opening the pinyin
+ * input cannot jump into unloaded memory. UNVERIFIED on
+ * hardware/emulator.
  *
  * TrainerInfo_Name readers (trainer card, battle intro, continue
  * screen, OT fields, mail, records) are deliberately NOT hooked:
@@ -39,7 +40,6 @@ typedef struct String String;
 
 extern void String_CopyChars(String *dest, const u16 *src);
 extern void String_ToChars(const String *str, u16 *dest, u32 maxLen);
-extern int CharCode_Compare(const u16 *a, const u16 *b); /* 0 if equal */
 extern void SetStringTemplateArg(void *template, int idx, String *str, int flag);
 
 enum {
@@ -51,10 +51,17 @@ enum {
 /* side 0 = Japanese (stored), side 1 = Chinese (displayed). */
 static const u16 *LookupPreset(const u16 *name, int fromSide)
 {
-    int i;
+    /* Bounded compare: a stored name without a terminator within its
+     * 8-u16 field must not scan past the field. */
+    int i, j;
     for (i = 0; i < PRESET_NAME_COUNT; i++) {
-        if (CharCode_Compare(name, sPresetNames[i][fromSide]) == 0)
-            return sPresetNames[i][fromSide ^ 1];
+        const u16 *preset = sPresetNames[i][fromSide];
+        for (j = 0; j < TRAINER_NAME_LEN; j++) {
+            if (name[j] != preset[j])
+                break;
+            if (name[j] == CHAR_EOS)
+                return sPresetNames[i][fromSide ^ 1];
+        }
     }
     return NULL;
 }
@@ -83,11 +90,23 @@ static void StoreName(u16 *dest, const String *str)
     u16 buf[TRAINER_NAME_LEN];
     const u16 *jp;
     String_ToChars(str, buf, TRAINER_NAME_LEN);
+    buf[TRAINER_NAME_LEN - 1] = CHAR_EOS;
     jp = LookupPreset(buf, 1);
-    if (jp)
+    if (jp) {
         CopyChars8(dest, jp);
-    else
+    } else {
+        int i, seenEos = 0;
         String_ToChars(str, dest, TRAINER_NAME_LEN);
+        /* Pad after the terminator so no stale bytes stay in the
+         * save name field. */
+        for (i = 0; i < TRAINER_NAME_LEN; i++) {
+            if (seenEos)
+                dest[i] = CHAR_EOS;
+            else if (dest[i] == CHAR_EOS)
+                seenEos = 1;
+        }
+        dest[TRAINER_NAME_LEN - 1] = CHAR_EOS;
+    }
 }
 
 /* MiscSaveBlock_SetRivalName replacement. */
