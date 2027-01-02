@@ -21,9 +21,11 @@ and test on a copy first.
 
 ## How it works
 
-Only two central functions are hooked
+Species-name conversion sits on the two central functions
 (`BoxPokemon_GetDataInternal` / `BoxPokemon_SetDataInternal`;
-Japanese-version addresses are documented in ADDRESSES.md):
+Japanese-version addresses are documented in ADDRESSES.md), with
+additional boundary hooks for record systems and preset trainer
+names:
 
 - Read: Pokémon without a nickname are displayed with the Chinese
   species name looked up by species ID; real nicknames are shown as-is;
@@ -40,13 +42,16 @@ Japanese-version addresses are documented in ADDRESSES.md):
   arm9 that guarantees it is loaded before first use and falls back to
   stock behavior on failure (see LOADING.md).
 - Preset player/rival names: the rival-name getter returns the Chinese
-  preset name for display (dialogue, TV, adventure log, rival battles);
-  the name setters convert a chosen Chinese preset back to Japanese
-  before storing; player-name dialogue shows the Chinese preset.
-  Screens that read the stored player name directly (trainer card,
-  continue screen, battle intro) still show Japanese by design, since
-  converting there would write Chinese names into save data. Custom
-  kana names are stored and shown unchanged.
+  preset name for display where the game reads the rival name through
+  that getter (dialogue and rival battles); the name setters convert
+  a chosen Chinese preset back to Japanese before storing;
+  player-name dialogue shows the Chinese preset. Names copied into
+  records (Hall of Fame OT name, photo/TV trainer names, adventure-log
+  player names) and screens that read the stored player name directly
+  (trainer card, continue screen, battle intro, summary OT name)
+  still show Japanese by design, since converting there would write
+  Chinese names into save data. Custom kana names are stored and
+  shown unchanged.
 - Text: species names (file 408) and preset names (file 421) stay
   Chinese for display; in-game trade preset nicknames (file 369) stay
   Japanese.
