@@ -12,12 +12,16 @@ log likewise store Japanese names and display Chinese names, so records
 stay readable when the save is loaded in the unmodified Japanese game.
 Preset player and rival names work the same way: the Chinese preset
 name is displayed (for example, the rival shows as the Chinese name
-for Jun) while the save keeps the Japanese preset name.
+for Jun) while the save keeps the Japanese preset name. The main
+text below describes Platinum; Diamond/Pearl/HeartGold/SoulSilver
+status and differences are in the last section.
 
-Status: **not yet verified on real hardware or an emulator**. Builds run
-on GitHub Actions with static checks; in-game behavior still needs to be
-verified in melonDS following [TESTING.md](TESTING.md). Back up your save
-and test on a copy first.
+Status: the **Platinum build has been verified in melonDS** by the
+user. The Diamond/Pearl/HeartGold/
+SoulSilver builds below are **not yet verified** in an emulator and
+are built in bootstrap mode only (see the last section). Builds run
+on GitHub Actions with static checks. Back up your save and test on
+a copy first, following [TESTING.md](TESTING.md).
 
 ## How it works
 
@@ -38,8 +42,9 @@ names:
   photos, the TV name-rating segment, and adventure-log online events)
   convert names at the storage/display boundary; addresses and methods
   are documented in RECORD_ADDRESSES.md.
-- The module is merged into Xzonn's pinyin overlay 0, with a stub in
-  arm9 that loads it before first use through the main and
+- The module is merged into Xzonn's pinyin overlay (overlay 0 for
+  Diamond/Pearl/Platinum, overlay 11 for HeartGold/SoulSilver),
+  with a stub that loads it before first use through the main and
   preset-name hooks and falls back to stock behavior for those hooks
   if loading fails (the preset-name setters then store a chosen
   Chinese preset as-is, like the stock translation). Record-system
@@ -58,9 +63,10 @@ names:
   still show Japanese by design, since converting there would write
   Chinese names into save data. Custom kana names are stored and
   shown unchanged.
-- Text: species names (file 408) and preset names (file 421) stay
-  Chinese for display; in-game trade preset nicknames (file 369) stay
-  Japanese.
+- Text: species names and preset names stay Chinese for display;
+  in-game trade preset nicknames stay Japanese (Platinum files
+  408/421/369; Diamond/Pearl 356/368/324; HeartGold/SoulSilver
+  232/247/198).
 
 ## Requirements
 
@@ -89,10 +95,15 @@ names:
 
 GitHub Actions builds automatically (see `.github/workflows/build.yml`):
 it clones the Xzonn repository at a pinned commit, runs
-`tools/integrate.py` to integrate this module, builds the Platinum
-patch, runs static checks, and uploads the artifact. This repository
-contains no ROM or original game binaries; build inputs come from the
-Xzonn repository.
+`tools/integrate.py` to integrate this module, builds the DP, Pt and
+HGSS patch groups, runs static checks (strict verify plus the
+mutation harness) for every game, and uploads the artifacts
+(`Patch-Pt-name-display`; the not-yet-releasable bootstrap groups as
+`Patch-DP-name-display-bootstrap` and
+`Patch-HGSS-name-display-bootstrap`, each containing
+`Patch-<game>.xzp` files). This repository contains no ROM or
+original game binaries; build inputs come from the Xzonn
+repository.
 
 ## License and credits
 
@@ -115,4 +126,35 @@ Xzonn repository.
   record-system addresses
 - [LOADING.md](LOADING.md) — load timing and stub design
 - [BUILD_REPORT.md](BUILD_REPORT.md) — build integration report
+- [AUDIT.md](AUDIT.md) — adversarial audit notes and residual risks
 - [TESTING.md](TESTING.md) — melonDS verification checklist
+
+## Diamond / Pearl / HeartGold / SoulSilver status
+
+The same display-layer mechanism is implemented for Diamond, Pearl,
+HeartGold and SoulSilver (per-game configuration in
+`tools/game_config.py`, Japanese ROMs; apply `Patch-D.xzp` /
+`Patch-P.xzp` / `Patch-HG.xzp` / `Patch-SS.xzp` with NitroPatcher,
+same save-copy precautions as Platinum). Platinum remains the only
+build verified in an emulator. The four new games are **not
+golden-pinned and not verified in an emulator**: CI builds them in
+bootstrap mode (structural checks only, artifacts explicitly not
+releasable and named with a `-bootstrap` suffix) until golden
+manifests are reviewed and pinned and melonDS testing passes.
+
+Known omissions / open items for the new games, beyond the Platinum
+omissions above:
+
+- Diamond/Pearl: the Battle Tower record copy path was not located
+  in the provided overlays, so Battle Tower records are not covered.
+- HeartGold/SoulSilver: the adventure-log online-event path was not
+  located (no journal hook), TV text appears to be unused Platinum
+  residue (no TV hook), and the PokéWalker diary nickname copy is
+  not covered.
+- Diamond/Pearl and HeartGold/SoulSilver move the pinyin overlay up
+  (0x100 / 0x180 bytes of main arena heap) so the loading stub fits
+  an autoload loader region; this needs emulator verification.
+- HeartGold/SoulSilver have no journal/TV hooks (6 stub selectors
+  instead of 7), so adventure-log and TV names there follow the
+  stock translation behavior; Diamond/Pearl have journal/TV hooks
+  but no Battle Tower (frontier) record copy hook.
