@@ -29,7 +29,13 @@ def load_chartable(path):
     for line in open(path, encoding="utf-8"):
         m = re.match(r"([0-9A-Fa-f]{4})\t(.*)", line.rstrip("\n"))
         if m and m.group(2):
-            table.setdefault(m.group(2), int(m.group(1), 16))
+            char, code = m.group(2), int(m.group(1), 16)
+            if char in table and table[char] != code:
+                raise SystemExit(
+                    f"CharTable maps {char!r} to both "
+                    f"{table[char]:#06x} and {code:#06x}; encoding "
+                    "would depend on line order")
+            table.setdefault(char, code)
     return table
 
 
@@ -58,6 +64,15 @@ def main():
     rows = []
     jp_seen = {}
     cn_seen = {}
+    seen_index = set()
+    for e in entries:
+        if not isinstance(e.get("index"), int) or isinstance(e["index"], bool):
+            raise SystemExit(f"monsname entry with bad index: {e!r}")
+        if e["index"] in seen_index:
+            raise SystemExit(f"duplicate monsname index {e['index']}")
+        seen_index.add(e["index"])
+        if not e.get("original") or not e.get("translation"):
+            raise SystemExit(f"monsname entry missing name: {e!r}")
     for e in sorted(entries, key=lambda x: x["index"]):
         idx, name, cn_name = e["index"], e["original"], e["translation"]
         jp_codes = encode(name, table, "Japanese")

@@ -27,7 +27,13 @@ def load_chartable(path):
     for line in open(path, encoding="utf-8"):
         m = re.match(r"([0-9A-Fa-f]{4})\t(.*)", line.rstrip("\n"))
         if m and m.group(2):
-            table.setdefault(m.group(2), int(m.group(1), 16))
+            char, code = m.group(2), int(m.group(1), 16)
+            if char in table and table[char] != code:
+                raise SystemExit(
+                    f"CharTable maps {char!r} to both "
+                    f"{table[char]:#06x} and {code:#06x}; encoding "
+                    "would depend on line order")
+            table.setdefault(char, code)
     return table
 
 
@@ -52,11 +58,18 @@ def main():
     table = load_chartable(chartable)
     pairs = {}
     for e in entries:
+        if not e.get("original") or not e.get("translation"):
+            raise SystemExit(f"opening_name entry missing name: {e!r}")
         if e["original"] in EXCLUDE:
             continue
+        # Exact duplicates are legitimate (the same preset appears
+        # in both the player and rival lists); conflicting ones
+        # would make the reverse lookup ambiguous.
         prev = pairs.setdefault(e["original"], e["translation"])
         if prev != e["translation"]:
-            raise SystemExit(f"conflicting translations for {e['original']}")
+            raise SystemExit(
+                f"conflicting translations for {e['original']!r}: "
+                f"{prev!r} vs {e['translation']!r}")
     if len(set(pairs.values())) != len(pairs):
         raise SystemExit("Chinese preset names are not unique; reverse lookup ambiguous")
     if len(pairs) != EXPECTED_COUNT:

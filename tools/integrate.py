@@ -11,13 +11,23 @@ loudly instead of silently mis-building.
 --dry-run: check anchors and print the plan, write nothing.
 """
 import argparse
+import hashlib
+import re
 import shutil
 import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_patch import MODULE_IMPORT_DEFS, parse_symbols_ld  # noqa: E402
+
 ARM9_BASE = 0x02000000
 # Record entry trampolines: symbol -> JP entry address.
+REPLAY_EXPECTED = {
+    0x0202DD9C: "f8b5051c0e1c171c1c1c002d",
+    0x0202BCC4: "f8b5071c06980d1c00921e1c",
+    0x0202BD94: "f8b5071c06980d1c00921e1c",
+}
 REPLAY_ENTRIES = {
     "HallOfFame_GetEntryPokemonData_Orig": 0x0202DD9C,
     "JournalEntry_CreateEventGotPokemonFromTrade_Orig": 0x0202BCC4,
@@ -27,25 +37,28 @@ REPLAY_ENTRIES = {
 SYMBOLS_Pt_EXTRA = """
 /* Name-display module imports (JP Platinum, see ADDRESSES.md and
    RECORD_ADDRESSES.md in the name-display repository).
-   CRITICAL: these Thumb functions must be defined at their EVEN
-   addresses, exactly like Xzonn's own imports above. Defining an
-   absolute symbol as addr|1 gives it no Thumb marking, so GNU ld
-   encodes every call as BLX-immediate, switching the CPU to ARM
-   state inside Thumb game code - build #5 black-screened on
-   continue and froze after naming for exactly this reason
-   (17 BLX call sites in the artifact). Even absolute symbols
-   encode as BL and stay in Thumb state. */
-MessageLoader_GetSpeciesName = 0x0200B1B4;
-String_CopyChars = 0x0202391C;
-String_ToChars = 0x020239E4;
-CharCode_Compare = 0x0200220C;
-HallOfFame_AddEntry_Orig = 0x0202DB50;
-CopyPokemonToFrontierMon_Orig = 0x0204A5D8;
-PhotoPokemon_SetDataFromMon_Orig = 0x020294DC;
-FieldSystem_SaveTVSegment = 0x0206C638;
-TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8;
-JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4;
-SetStringTemplateArg = 0x0200B384;
+   CRITICAL: these Thumb functions must be defined as addr|1,
+   exactly like Xzonn's own imports above. GNU ld decides BL vs
+   BLX from the absolute symbol's parity: addr|1 = Thumb (calls
+   encode as BL), even = ARM (calls encode as BLX-immediate,
+   switching the CPU to ARM state inside Thumb game code).
+   Build #5 defined them at even addresses: all 17 module calls
+   encoded as BLX, black-screening on continue and freezing
+   after naming. In the same artifact Xzonn's addr|1 imports
+   encode as BL (10 call sites) and the even FS_LoadOverlay
+   (ARM code) correctly encodes as BLX in the loader - that
+   contrast is the evidence; do not invert it again. */
+MessageLoader_GetSpeciesName = 0x0200B1B4|1;
+String_CopyChars = 0x0202391C|1;
+String_ToChars = 0x020239E4|1;
+CharCode_Compare = 0x0200220C|1;
+HallOfFame_AddEntry_Orig = 0x0202DB50|1;
+CopyPokemonToFrontierMon_Orig = 0x0204A5D8|1;
+PhotoPokemon_SetDataFromMon_Orig = 0x020294DC|1;
+FieldSystem_SaveTVSegment = 0x0206C638|1;
+TVSegment_LoadMessage_RateThatNameChange_Orig = 0x0206CEF8|1;
+JournalEntry_GetOnlineEventTrade_Orig = 0x0202C0F4|1;
+SetStringTemplateArg = 0x0200B384|1;
 """
 
 # Code appended to scripts/gen4_binaries.py. Writes the arm9-side
@@ -82,29 +95,32 @@ def install_name_display(group, game, main, table):
   if len(loader) > 0x12C:
     raise ValueError("loader+stub exceeds the 0x12C zero area")
   # Stub structure assertions: entry points, fallback offset table
-  # and state halfword must exist and decode inside the zero area,
+  # and state byte must exist and decode inside the zero area,
   # in selector order, so a stub layout change fails the build
   # instead of shipping a broken fallback path.
   for symbol in ("NameDisplay_StubGet", "NameDisplay_StubSet",
                  "NameDisplay_StubRivalName", "NameDisplay_StubRivalSetter",
                  "NameDisplay_StubPlayerSetter",
                  "NameDisplay_StubPlayerTemplate",
+                 "NameDisplay_StubJournalGet",
                  "NameDisplay_StubFallbackOffsets", "NameDisplay_StubState",
                  "NameDisplay_StubFallbackBase", "NameDisplay_StubEnd",
                  "Pinyin_LoadOnce"):
     if symbol not in loader_symbols:
       raise ValueError(f"loader symbol {symbol} missing")
   table_addr = loader_symbols["NameDisplay_StubFallbackOffsets"] & ~1
-  state_addr = loader_symbols["NameDisplay_StubState"] & ~1
-  if state_addr != table_addr + 6:
-    raise ValueError("stub state halfword is not at fallback table + 6")
+  # State byte is at table+7 (odd address): do not mask the symbol
+  # value, masking would turn +7 into +6 and fail the check below.
+  state_addr = loader_symbols["NameDisplay_StubState"]
+  if state_addr != table_addr + 7:
+    raise ValueError("stub state byte is not at fallback table + 7")
   loader_base = 0x020F8834
   table_off = table_addr - loader_base
-  offsets = loader[table_off:table_off + 6]
+  offsets = loader[table_off:table_off + 7]
   targets = [table_addr + b for b in offsets]
   if any(not b & 1 for b in offsets) or \
           any(not loader_base <= (t & ~1) < loader_base + len(loader)
-              for t in targets) or len(set(targets)) != 6:
+              for t in targets) or len(set(targets)) != 7:
     raise ValueError(f"stub fallback offsets do not decode: {offsets.hex()}")
   print("[name-display] stub fallback targets "
         + " ".join(f"{t:#010x}" for t in targets))
@@ -148,8 +164,9 @@ def install_name_display(group, game, main, table):
   # live r3 argument; prologue in the overlay pops and branches.
   # Original entry bytes verified first (JP arm9, see
   # RECORD_ADDRESSES.md). These enter the overlay directly: their
-  # callers are only reachable in-game after the main get hook has
-  # loaded the module (see AUDIT.md residual-risk note).
+  # callers are only reachable in-game, after the main-menu
+  # continue render has loaded the module through the stub (see
+  # AUDIT.md residual-risk note).
   for addr, prologue, expect in (
     (0x0202DD9C, "NameDisplay_HallGetPrologue", "f8b5051c0e1c171c1c1c002d"),
     (0x0202BCC4, "NameDisplay_JournalTradePrologue", "f8b5071c06980d1c00921e1c"),
@@ -170,7 +187,6 @@ def install_name_display(group, game, main, table):
     (0x02029568, 0x020294DC, "NameDisplay_PhotoSetData"),
     (0x02029F92, 0x020294DC, "NameDisplay_PhotoSetData"),
     (0x0206CEF0, 0x0206C638, "NameDisplay_TVSaveSegment"),
-    (0x0202BFF4, 0x0202C0F4, "NameDisplay_JournalGetOnlineEventTrade"),
   ):
     offset = site - ARM9_BASE
     target = _nd_thumb_bl_target(arm9, offset)
@@ -178,6 +194,22 @@ def install_name_display(group, game, main, table):
       raise ValueError(f"BL at {site:#010x} targets {target:#010x}, expected {orig:#010x}")
     write(offset, _nd_thumb_bl(site, symbols[wrapper] & ~1),
           f"call site -> {wrapper}")
+
+  # Journal online-event unpack: BL site rewritten to the arm9
+  # loading stub (selector 6), not straight into the overlay. The
+  # journal auto-display on continue can reach this unpack before
+  # any party/box read (pret FieldTask_LoadSavedGameMap opens the
+  # journal before loading the map), so it needs the stub's
+  # load-or-retail-fallback guarantee like the main hooks. The
+  # wrapper signature matches the original (r3 unused), so the
+  # stub fallback is a plain tail jump to the original entry.
+  site, orig = 0x0202BFF4, 0x0202C0F4
+  offset = site - ARM9_BASE
+  target = _nd_thumb_bl_target(arm9, offset)
+  if target != orig:
+    raise ValueError(f"BL at {site:#010x} targets {target:#010x}, expected {orig:#010x}")
+  write(offset, _nd_thumb_bl(site, loader_symbols["NameDisplay_StubJournalGet"] & ~1),
+        "call site -> NameDisplay_StubJournalGet (selector 6)")
 
   # TV display: program-table pointer rewrite.
   offset = 0x020EF67C - ARM9_BASE
@@ -212,6 +244,8 @@ def gen_replay(xzonn: Path, dest: Path, dry: bool) -> None:
     data = (xzonn / "original_files/Pt/Pt/arm9.bin").read_bytes()
     main = code.MainCodeFile(data[:-12], ARM9_BASE)
     arm9 = main.sections[0].data
+    if len(arm9) < 0x0202DD9C - ARM9_BASE + 12:
+        raise SystemExit("JP arm9 section too small for record entries")
     out = [
         "@ replay_gen.S - GENERATED by tools/integrate.py from the JP",
         "@ arm9 entry bytes. Do not edit by hand.",
@@ -222,10 +256,26 @@ def gen_replay(xzonn: Path, dest: Path, dry: bool) -> None:
     ]
     for symbol, addr in REPLAY_ENTRIES.items():
         entry = bytes(arm9[addr - ARM9_BASE: addr - ARM9_BASE + 12])
+        expected = REPLAY_EXPECTED[addr]
+        if entry.hex() != expected:
+            raise SystemExit(
+                f"record entry bytes at {addr:#010x} are {entry.hex()}, "
+                f"expected {expected}; JP arm9 changed, manual review")
         halfwords = struct.unpack("<6H", entry)
         for hw in halfwords:
             top5 = hw >> 11
-            if top5 in (0b11110, 0b11111, 0b11100, 0b01001, 0b10100) or hw >> 12 == 0b1101:
+            # Anything PC-relative, branching, or control-transfer
+            # cannot be replayed at a different address: BL/BLX/B,
+            # ldr-literal, adr, conditional branch, bx/blx register
+            # (01000111x), pop {pc} / add sp+pop-pc forms
+            # (1011110x with P bit), mov/add to pc (01000110x with
+            # Rd=pc or 01000100x with Rd=pc), svc/bkpt.
+            if top5 in (0b11110, 0b11111, 0b11100, 0b01001, 0b10100) \
+                    or hw >> 12 == 0b1101 \
+                    or hw >> 7 == 0b010001111 or hw >> 7 == 0b010001110 \
+                    or (hw >> 9 == 0b1011110 and hw & 0x100) \
+                    or (hw & 0xFF87) == 0x4687 or (hw & 0xFF87) == 0x4487 \
+                    or hw >> 8 == 0b11011111 or hw >> 8 == 0b10111110:
                 raise SystemExit(
                     f"unsafe instruction {hw:04x} in entry of {symbol} "
                     f"at {addr:#010x}; manual replay needed")
@@ -244,6 +294,43 @@ def gen_replay(xzonn: Path, dest: Path, dry: bool) -> None:
         ]
     dest.write_text("\n".join(out) + "\n", encoding="utf-8")
     print(f"[integrate] wrote {dest}")
+
+
+def check_symbols_extra(xzonn: Path) -> None:
+    """SYMBOLS_Pt_EXTRA must define exactly the module imports as
+    addr|1 (even = BLX bug, build #5; see SYMBOLS_Pt_EXTRA), and none
+    of the names may already be defined in Xzonn's symbols_Pt.ld
+    (a duplicate definition would silently win/lose by link order).
+    Runs in dry-run too."""
+    imports = parse_symbols_ld(SYMBOLS_Pt_EXTRA)
+    if imports != MODULE_IMPORT_DEFS:
+        raise SystemExit(
+            f"[integrate] SYMBOLS_Pt_EXTRA {imports} != module imports "
+            f"{MODULE_IMPORT_DEFS}; Thumb imports must be addr|1 "
+            "(even addresses encode calls as BLX)")
+    symbols = xzonn / "asm/pinyin_keyboard/common/symbols_Pt.ld"
+    existing = parse_symbols_ld(symbols.read_text(encoding="utf-8"))
+    clash = sorted(set(imports) & set(existing))
+    if clash:
+        raise SystemExit(
+            f"[integrate] symbols_Pt.ld already defines {clash}; "
+            "refusing to append duplicate definitions")
+    print(f"[integrate] symbols extra OK: {len(imports)} addr|1 imports, "
+          "no clash with symbols_Pt.ld")
+
+
+def copy_verified(src: Path, dest: Path, dry: bool) -> None:
+    print(f"[integrate] copy {src.name} -> {dest.parent.name}/")
+    if dry:
+        if not src.exists():
+            raise SystemExit(f"[integrate] source {src} missing")
+        return
+    if not dest.parent.is_dir():
+        raise SystemExit(f"[integrate] destination dir {dest.parent} missing")
+    shutil.copyfile(src, dest)
+    if hashlib.sha256(src.read_bytes()).digest() != \
+            hashlib.sha256(dest.read_bytes()).digest():
+        raise SystemExit(f"[integrate] copy of {src} corrupted at {dest}")
 
 
 def main() -> None:
@@ -267,15 +354,22 @@ def main() -> None:
                 "was already integrated; use a fresh clone instead of "
                 "re-running integrate.py")
 
+    check_symbols_extra(xzonn)
+    # The loader Makefile must actually pick stub.S up (wildcard);
+    # if upstream switches to an explicit source list, copying the
+    # file would silently build a stub-less loader.
+    loader_mk = (xzonn / "asm/pinyin_keyboard/overlay_ldr/Makefile") \
+        .read_text(encoding="utf-8")
+    if "wildcard src/*.S" not in loader_mk and "stub.S" not in loader_mk:
+        raise SystemExit(
+            "[integrate] loader Makefile neither wildcards src/*.S "
+            "nor names stub.S; stub would not be built")
+
     # 1. Copy module sources into the pinyin overlay / loader.
     for name in ("name_display.c", "record_hooks.c", "trainer_name.c",
                  "hooks.S", "jp_species_names.h", "preset_names.h"):
-        print(f"[integrate] copy src/{name} -> overlay/src/")
-        if not dry:
-            shutil.copyfile(repo / "src" / name, overlay_src / name)
-    print("[integrate] copy src/stub.S -> overlay_ldr/src/")
-    if not dry:
-        shutil.copyfile(repo / "src/stub.S", loader_src / "stub.S")
+        copy_verified(repo / "src" / name, overlay_src / name, dry)
+    copy_verified(repo / "src/stub.S", loader_src / "stub.S", dry)
     gen_replay(xzonn, overlay_src / "replay_gen.S", dry)
 
     # 2. Overlay Makefile: add module objects for Platinum only.
@@ -300,6 +394,13 @@ def main() -> None:
         with symbols.open("a", encoding="utf-8") as fh:
             fh.write(SYMBOLS_Pt_EXTRA)
         print("[integrate] append symbols to symbols_Pt.ld")
+        merged = symbols.read_text(encoding="utf-8")
+        names = re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", merged)
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise SystemExit(
+                f"[integrate] duplicate symbol definitions after "
+                f"append: {dupes}")
 
     # 4. Text: keep 369 (NPC trade preset nicknames) Japanese in the
     #    normal build; 408 (species names) stays Chinese for display.
@@ -321,36 +422,56 @@ def main() -> None:
         "        loadCookie = 0;\n"
         "    }\n",
         "/* Idempotent overlay-0 load, shared by the overlay-60 static-init\n"
-        " * wrapper below and the name-display stub (stub.S). Returns\n"
-        " * nonzero when the overlay is loaded. Cookie states:\n"
-        " *   0x50494E59        not loaded, no failed attempt yet\n"
-        " *   1                 loading (stored before FS_LoadOverlay, so a\n"
-        " *                     concurrent stub/static-init caller cannot\n"
-        " *                     start a second load of overlay 0)\n"
-        " *   0                 loaded (the other path must not reload)\n"
-        " *   0x50494E59 + n    n failed attempts (failure restores the\n"
-        " *                     cookie to this state, so a later call may\n"
-        " *                     retry); at +3 the failure is latched and\n"
-        " *                     no further FS attempt is made, preventing\n"
-        " *                     a retry storm on every hooked call. */\n"
+        " * wrapper below and the name-display stub (stub.S). Returns 2\n"
+        " * when the overlay is loaded (the stub stores the return value\n"
+        " * directly as its loaded state), 0 otherwise. Cookie states\n"
+        " * are small integers, not the stock magic word, so the loader\n"
+        " * needs no literal-pool compare in the 300-byte zero area:\n"
+        " *   2        not loaded, no failed attempt yet\n"
+        " *   1        loading (stored before FS_LoadOverlay, so a\n"
+        " *            concurrent stub/static-init caller cannot start\n"
+        " *            a second load of overlay 0)\n"
+        " *   0        loaded (the other path must not reload)\n"
+        " *   3, 4     failed attempts (failure restores the cookie to\n"
+        " *            this state, so a later call may retry); at 5 the\n"
+        " *            failure is latched and no further FS attempt is\n"
+        " *            made, preventing a retry storm on every hooked\n"
+        " *            call. Three FS attempts total, as before. */\n"
         "int Pinyin_LoadOnce() {\n"
         "    /* Keep this in .data so the tiny loader needs no extra ARM9 BSS section. */\n"
-        "    static u32 loadCookie = 0x50494E59;\n"
+        "    static u32 loadCookie = 2;\n"
         "    u32 cookie = loadCookie;\n"
         "    if (cookie == 0) {\n"
-        "        return 1;\n"
+        "        return 2;\n"
         "    }\n"
-        "    if (cookie == 1 || cookie >= 0x50494E59 + 3) {\n"
+        "    if (cookie == 1 || cookie >= 5) {\n"
         "        return 0;\n"
         "    }\n"
         "    loadCookie = 1;\n"
         "    cookie = FS_LoadOverlay(0, OVERLAY_ID) ? 0 : cookie + 1;\n"
         "    loadCookie = cookie;\n"
-        "    return cookie == 0;\n"
+        "    return cookie ? 0 : 2;\n"
         "}\n"
         "\n"
         "void LoadOverlay() {\n"
         "    Pinyin_LoadOnce();\n",
+        dry)
+    # The original static-init range for Platinum is exactly one
+    # function pointer (Orig_OverlayStaticInitBegin 0x02228224,
+    # End 0x02228228 in symbols_Pt.ld), so the stock loop over the
+    # range is replaced by the single call it always performs;
+    # this frees zero-area bytes for the stub's journal selector.
+    patch_text(
+        loader_src / "overlay_ldr.c",
+        "    if (Orig_OverlayStaticInitBegin && Orig_OverlayStaticInitEnd) {\n"
+        "        for (void (**func)() = Orig_OverlayStaticInitBegin; func < Orig_OverlayStaticInitEnd; func++) {\n"
+        "            if (*func)\n"
+        "                (*func)();\n"
+        "        }\n"
+        "    }\n",
+        "    if (*Orig_OverlayStaticInitBegin) {\n"
+        "        (*Orig_OverlayStaticInitBegin)();\n"
+        "    }\n",
         dry)
     patch_text(
         loader_src / "overlay_ldr.c",
