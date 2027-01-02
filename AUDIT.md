@@ -240,3 +240,25 @@ align16(ram+size+bss),verify 新增此门。overlay 16 末端
   通过);integrate/verify/gen_stub_addrs/mutation harness
   同步 7 选择子;py_compile 通过。未推送、未实机,不声称
   实机可用。
+
+## 构建 #7 失败:gen_stub_addrs 未定义符号门误报 _start
+
+- 现象:build-font 成功,build-patch 在 Generate stub addresses
+  from overlay ELF 步失败,后续跳过,无产物(run 53258178827,
+  commit ae7d365)。
+- 根因:本轮新增 --symbols-ld 未定义符号门要求 overlay ELF
+  全部未定义符号都在 symbols_Pt.ld 中定义;但 Xzonn overlay 与
+  loader 的 linker.ld 均写 ENTRY(_start) 且无人定义 _start,
+  GNU ld 容忍未定义入口符号,两个 ELF 都带未定义 _start。
+  游戏按固定地址加载二进制并直调钩子入口,ELF 入口点永不使用。
+  路径 xzonn/asm/pinyin_keyboard/common/symbols_Pt.ld 在固定
+  commit 存在,parse_symbols_ld 对 addr|1 解析正确,奇偶门无误;
+  纯属白名单漏了 ENTRY 占位符。
+- 修复:verify_patch.py 新增 ELF_UNDEFINED_OK={"_start"} 单名
+  白名单,gen_stub_addrs.py 与 verify 的 overlay/loader 两处
+  未定义门共用;其他未定义符号仍拦截。mutation harness 新增
+  _start 单独放行、_start+真缺失符号仍拦截三例。
+- 本地验证:合成 overlay ELF(钩子/序言/包装/魔数分发表/
+  addr|1 导入/_start 未定义)跑 gen_stub_addrs 全参通过;
+  旧门逻辑对同一 ELF 报 undefined=['_start'] 复现失败。
+  未推送、未实机。
