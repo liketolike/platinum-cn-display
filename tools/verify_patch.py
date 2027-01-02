@@ -37,7 +37,8 @@ Gates, grouped by the bug class they exist to catch:
   never report PASS in CI). The symbols JSON is re-validated
   (parity, range, distinctness) and bound to the overlay ELF
   (addresses, STT_FUNC type, defined in an executable section, no
-  undefined symbols beyond the linker-script imports, magic +
+  undefined symbols beyond the linker-script imports and the
+  ENTRY(_start) placeholder (ELF_UNDEFINED_OK), magic +
   dispatch words in the ELF bytes). Loader ELF stub symbols get
   the same type/defined treatment.
 - Code templates: record prologues (full sequence + wrapper pool
@@ -215,6 +216,16 @@ MODULE_IMPORT_DEFS = {name: addr | 1
 # ARM-state game functions: BLX to them is correct, BL to them is
 # the inverse parity bug. FS_LoadOverlay is called from the stub.
 ARM_IMPORTS = {0x020C82F8}
+# Xzonn's overlay and loader linker scripts both say ENTRY(_start)
+# but nothing defines _start, so both ELFs carry it as an undefined
+# symbol (GNU ld tolerates an undefined entry symbol; a real
+# undefined reference would fail the link). The game loads the
+# overlay/loader binaries at fixed addresses and calls the hook
+# entries directly - the ELF entry point is never used. Exactly
+# this one name is allowed undefined; anything else is a missing
+# import. (Build #7's new undefined-symbol gate false-fired on
+# _start before any verify step could run.)
+ELF_UNDEFINED_OK = {"_start"}
 # Original record-entry bytes (12) replayed by replay_gen.S.
 RECORD_ENTRY_BYTES = {
     0x0202DD9C: "f8b5051c0e1c171c1c1c002d",
@@ -487,8 +498,10 @@ def main() -> None:
                   sym["type"] == STT_FUNC and sym["value"] & 1
                   and LOADER_LO <= (sym["value"] & ~1) < LOADER_HI,
                   f"{sym['value']:#010x} type={sym['type']}")
-        undef = loader_elf.undefined()
-        check("loader ELF no undefined symbols", not undef, f"{undef}")
+        undef = [name for name in loader_elf.undefined()
+                 if name not in ELF_UNDEFINED_OK]
+        check("loader ELF no undefined symbols except ENTRY(_start)",
+              not undef, f"{undef}")
 
     # Stub trampolines -> loader stub entries (exact when known),
     # and each entry must load its own selector then reach the
@@ -726,7 +739,8 @@ def main() -> None:
               magic_word.hex() if magic_word else "not in ELF sections")
         undef = overlay_elf.undefined()
         check("overlay ELF undefined symbols are ld imports only",
-              all(name in ld_imports for name in undef),
+              all(name in ld_imports or name in ELF_UNDEFINED_OK
+                  for name in undef),
               f"undefined={undef}")
         # Absolute import symbols in the ELF must be addr|1:
         # GNU ld treats an even absolute symbol as ARM and encodes

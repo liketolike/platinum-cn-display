@@ -487,8 +487,13 @@ def main() -> None:
     h.write_elfs(bad_type)
     h.expect("overlay ELF hook not STT_FUNC", "overlay ELF symbol",
              )
-    h.write_elfs(h.overlay_symbols + [("memcpy", 0, 0, 0)])
-    h.expect("overlay ELF undefined memcpy", "undefined symbols are ld")
+    # _start (ENTRY placeholder, build #7) is allowed undefined,
+    # but it must not widen the gate: _start + a real missing
+    # import is still rejected, in both ELFs.
+    h.write_elfs(h.overlay_symbols + [("_start", 0, 0, 0),
+                                      ("memcpy", 0, 0, 0)])
+    h.expect("overlay ELF undefined memcpy beside _start",
+             "undefined symbols are ld")
     even_import = [(n, a & ~1 if n == "String_CopyChars" else a, t, s)
                    for n, a, t, s in h.overlay_symbols]
     h.write_elfs(even_import)
@@ -496,8 +501,22 @@ def main() -> None:
     h.write_elfs()
     h.write_loader_elf(type_override={"NameDisplay_StubGet": 0})
     h.expect("loader ELF stub not STT_FUNC", "loader ELF symbol")
-    h.write_loader_elf(extra=[("FS_LoadOverlay", 0, 0, 0)])
-    h.expect("loader ELF undefined symbol", "loader ELF no undefined")
+    h.write_loader_elf(extra=[("_start", 0, 0, 0),
+                              ("FS_LoadOverlay", 0, 0, 0)])
+    h.expect("loader ELF undefined symbol beside _start",
+             "loader ELF no undefined")
+    # _start alone in both ELFs (the real build #7 link output)
+    # must not trip either undefined gate.
+    h.write_elfs(h.overlay_symbols + [("_start", 0, 0, 0)])
+    h.write_loader_elf(extra=[("_start", 0, 0, 0)])
+    _rc, start_fails, _out = h.run_verify()
+    start_ok = not any("undefined" in line
+                       for line in start_fails.values())
+    h.results.append(("overlay+loader ELF undefined _start only",
+                      start_ok))
+    print(f"[mutation] {'CAUGHT' if start_ok else 'MISSED'} "
+          f"overlay+loader ELF undefined _start only")
+    h.write_elfs()
     h.write_loader_elf()
 
     # --- strict mode cannot degrade ---
@@ -570,6 +589,13 @@ def run_tool_mutations(h):
     record("gen_stub_addrs rejects undefined non-import",
            gen_stub(h.overlay_symbols + [("memset", 0, 0, 0)],
                     "undef").returncode != 0)
+    record("gen_stub_addrs accepts undefined _start only (build #7)",
+           gen_stub(h.overlay_symbols + [("_start", 0, 0, 0)],
+                    "start").returncode == 0)
+    record("gen_stub_addrs rejects _start + undefined non-import",
+           gen_stub(h.overlay_symbols + [("_start", 0, 0, 0),
+                                         ("memset", 0, 0, 0)],
+                    "start+undef").returncode != 0)
     dup = h.overlay_symbols + [("NameDisplay_GetValue",
                                 h.symbols["hooks"]["NameDisplay_GetValue"],
                                 2, 1)]

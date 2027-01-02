@@ -16,7 +16,8 @@ Thumb where a function is expected, or duplicated where distinct
 targets are required, so a placeholder address can never ship
 silently (stub.S also #errors without the generated header). The
 magic + dispatch words are read back from the ELF section bytes,
-undefined symbols must be linker-script imports (--symbols-ld),
+undefined symbols must be linker-script imports (--symbols-ld)
+or the ENTRY(_start) placeholder (ELF_UNDEFINED_OK),
 and every module import must be defined as addr|1: GNU ld treats
 an even absolute symbol as ARM and encodes Thumb calls to it as
 BLX-immediate, switching to ARM state in Thumb game code (build
@@ -31,7 +32,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from elf_min import Elf, ElfError, SHF_EXECINSTR, SHN_ABS, STT_FUNC  # noqa: E402
-from verify_patch import MODULE_IMPORTS, parse_symbols_ld  # noqa: E402
+from verify_patch import (  # noqa: E402
+    ELF_UNDEFINED_OK, MODULE_IMPORTS, parse_symbols_ld)
 
 OVERLAY_LO = 0x0226FFC0
 OVERLAY_HI = 0x02400000
@@ -160,7 +162,12 @@ def main() -> None:
     if args.symbols_ld:
         ld_imports = parse_symbols_ld(
             Path(args.symbols_ld).read_text(encoding="utf-8"))
-        undef = [name for name in elf.undefined() if name not in ld_imports]
+        # ELF_UNDEFINED_OK: Xzonn's ENTRY(_start) placeholder, never
+        # defined or called (see verify_patch.py). Build #7 failed
+        # here on exactly ['_start'].
+        undef = [name for name in elf.undefined()
+                 if name not in ld_imports
+                 and name not in ELF_UNDEFINED_OK]
         if undef:
             raise SystemExit(
                 f"undefined overlay symbols not in symbols_Pt.ld: {undef}")
